@@ -1,0 +1,394 @@
+"""Independent checks of the two-pass example and its decision evidence (§11)."""
+import numpy as np
+import pytest
+
+import cornetto as co
+
+X = np.array([[3, 1, 3, 3], [1, 3, 1, 1]])
+KEEP = (0, 2, 3)
+ROOT = 2**63 + 1
+
+
+def experiment(x=X, *, last=False, change_cleaned=False):
+    """Use all eight supplied fits and both sets of references."""
+    z = np.array([1, 3, 5, 7]) / 8
+    draws = {}
+    for name, n in (("initial", 4), ("cleaned", 3)):
+        fits = {}
+        for rank in (1, 2):
+            if name == "initial":
+                counts = np.full((2, n), 2)
+                P = [[.5], [.5]] if rank == 1 else np.array([[49, 15], [15, 49]]) / 64
+            else:
+                counts = np.full((2, n), 2) if change_cleaned else X[:, KEEP]
+                P = X[:, KEEP[:rank]] / 4
+            for r in range(2):
+                fits[rank, r] = dict(bootstrap=counts, P=P, U=np.zeros((rank, rank)),
+                                     V=np.zeros((n, rank)))
+        draws[name] = dict(fits=fits, references={2: [np.array([z, 1-z])] * 50})
+    return co.discover_cohort(X[:, [0, 2, 3, 1]] if last else x, draws=draws, seed=ROOT,
+                              max_rank=2, replicates=2, min_iter=2, max_iter=3, check_interval=1)
+
+
+@pytest.fixture(scope="module")
+def run():
+    return experiment()
+
+
+def test_specification_two_pass(run, tmp_path):
+    result = co.load(co.save(run, tmp_path/"observed"))
+    d = co.load_diagnostics(tmp_path/"observed"/"diagnostics.json")
+    assert result.initial.rank == 2 and result.cleaned.rank == 1
+    assert [(r.position, r.components) for r in d.history.removed] == [(1, (1,))]
+    assert result.cleaned.positions == KEEP
+    for observed in (d.initial, d.cleaned):
+        assert all(f.iterations == 2 and f.converged for rank in observed.ranks
+                   for f in rank.replicates)
+        assert all(rank.retained == (0, 1) for rank in observed.ranks)
+    rank = d.initial.ranks[1]
+    np.testing.assert_allclose(rank.dispersion, [.44021325, 0, 0, 0], atol=1e-7)
+    np.testing.assert_allclose(np.add(rank.gap, rank.dispersion),
+                               [.15627814, .03037881, .01518940, 0], atol=1e-7)
+    np.testing.assert_allclose(result.initial.H, np.array([[66, 2, 66, 66], [2, 66, 2, 2]])/17)
+    np.testing.assert_allclose(result.cleaned.W, [[.75], [.25]])
+    np.testing.assert_allclose(result.cleaned.H, [[4, 4, 4]])
+    both = co.verify_cohort(X, discovery=result)
+    assert both.initial.seed == both.cleaned.seed == ROOT
+    assert both.initial.scope == both.cleaned.scope == "full"
+    assert both.initial.checked == both.cleaned.checked == ("X", "W", "H")
+    assert both.cleaned.history.experiment_id == run.diagnostics.history.experiment_id
+    assert co.verify(X, diagnostics=d, W=result.final.W, pass_name="cleaned").rank == 1
+    with pytest.raises(ValueError, match="pass_name"):
+        co.verify(X, discovery=result)
+
+
+def test_mad_and_explicit_selection():
+    data = np.array([[6, 2], [2, 6]])
+    samples = [data, [[6, 4], [2, 4]], [[7, 7], [1, 1]]]
+    fits = {(1, i): dict(bootstrap=s, U=[[0]], V=[[0], [0]]) for i, s in enumerate(samples)}
+    r = co.discover(data, max_rank=1, initialization="flat", replicates=3, seed=0,
+                    max_iter=3, min_iter=2, check_interval=1, draws={"fits": fits})
+    assert co.verify(data, discovery=r).rank == 1
+    d = r.diagnostics
+    for change in (dict(filter=None), dict(filter_multiplier=100)):
+        bad = co.Record(d, settings=co.Record(d.settings, **change))
+        with pytest.raises(ValueError, match="filter|retained"):
+            co.verify(data, W=r.W, diagnostics=bad)
+    for change in (dict(rule="plateau"), dict(fallback=0), dict(boundary="upper")):
+        bad = co.Record(d, selection=co.Record(d.selection, **change))
+        with pytest.raises(ValueError, match="selection"):
+            co.verify(data, W=r.W, diagnostics=bad)
+
+
+@pytest.mark.parametrize("method", ["mad", "relative", "distribution", None])
+def test_filter_evidence(method):
+    r = co.discover(X, seed=1, filter=method, max_rank=1, max_iter=3, replicates=3)
+    d, row = r.diagnostics, r.diagnostics.ranks[0]
+    assert co.verify(X, discovery=r).rank == 1
+    for changed in (co.Record(row, retained=tuple(reversed(row.retained))),
+                    co.Record({k: v for k, v in row.items() if k != "filter_evidence"}),
+                    co.Record(row, filter_evidence=co.Record(row.filter_evidence, applied="yes"))):
+        with pytest.raises(ValueError):
+            co.verify(X, diagnostics=co.Record(d, ranks=[changed]), W=r.W)
+    if method == "distribution":
+        p = row.filter_evidence.probabilities
+        for change in (dict(reference=10), dict(probabilities=[(2., 0.), *p[1:]]),
+                       dict(probabilities=[(.05, .2)] * 3), dict(probabilities=[(.2, .05)] * 3)):
+            changed = co.Record(row, filter_evidence=co.Record(row.filter_evidence, **change))
+            with pytest.raises(ValueError, match="filter|probabilit|retained"):
+                co.verify(X, diagnostics=co.Record(d, ranks=[changed]), W=r.W)
+
+
+@pytest.mark.parametrize("change", [
+    dict(silhouettes=[np.nan, 1.]), dict(groups=((0, 1), (1, 2))),
+    dict(supports=[3, 1]), dict(pooled_silhouette=.5), dict(mean_silhouette=.4),
+    dict(min_silhouette=.2), dict(stable=False), dict(retained_fraction=.3),
+    dict(optimal_groups=1), dict(spread=[1.]), dict(retained_converged=1),
+    dict(embedding_dimension=5), dict(retained=[0]), dict(converged=1),
+])
+def test_rank_evidence(run, change):
+    d = run.initial.diagnostics
+    bad = co.Record(d, ranks=(d.ranks[0], co.Record(d.ranks[1], **change)))
+    with pytest.raises(ValueError):
+        co.verify(X, diagnostics=bad, W=run.initial.W, pass_name="initial")
+
+
+def test_stopping_and_alignment_evidence(run):
+    d = run.initial.diagnostics
+    for change in (dict(max_iter=1), dict(min_iter=3), dict(check_interval=3), dict(tolerance=0.)):
+        bad = co.Record(d, settings=co.Record(d.settings, **change))
+        with pytest.raises(ValueError, match="replicate|stopping"):
+            co.verify(X, diagnostics=bad, W=run.initial.W, pass_name="initial")
+
+    # Covers the entire pooled population, but not one component from each fit.
+    row = co.Record(d.ranks[1], groups=((0, 1), (2, 3)))
+    for method in ("first", "mst"):
+        bad = co.Record(d, settings=co.Record(d.settings, consensus=method), ranks=(d.ranks[0], row))
+        with pytest.raises(ValueError, match="alignment"):
+            co.verify(X, diagnostics=bad, W=run.initial.W, pass_name="initial")
+
+
+def test_selection_summary(run):
+    d = run.initial.diagnostics
+    adjacent = d.selection.adjacent[0]
+    for change in (dict(consistent_ranks=(1,)), dict(stable_ranks=()), dict(fallback=2),
+                   dict(specimen_limit=True), dict(adjacent=()),
+                   dict(adjacent=[co.Record(adjacent, lower=2)]),
+                   dict(adjacent=[co.Record(adjacent, tail=-.01)])):
+        bad = co.Record(d, selection=co.Record(d.selection, **change))
+        with pytest.raises(ValueError):
+            co.verify(X, diagnostics=bad, W=run.initial.W, pass_name="initial")
+
+
+def test_verify_every_supplied_pass(run):
+    d = run.diagnostics
+    for which in ("initial", "cleaned"):
+        other = "cleaned" if which == "initial" else "initial"
+        swapped = co.Record(run[which], H=run[which].H + 1)
+        with pytest.raises(ValueError, match="exposures"):
+            co.verify(X, discovery=co.Record(run, **{which: swapped}), pass_name=other)
+        bad_burdens = co.Record(d[which], burdens=[5]*len(d[which].specimens))
+        with pytest.raises(ValueError, match="burden"):
+            co.verify(X, W=run[other].W, diagnostics=co.Record(d, **{which: bad_burdens}),
+                      pass_name=other)
+        bad = co.Record(run[which], diagnostics=co.Record(d[which], ranks=()))
+        with pytest.raises(ValueError, match="grid"):
+            co.verify(X, discovery=co.Record(run, **{which: bad}), pass_name=other)
+    with pytest.raises(ValueError, match="pass"):
+        co.verify_cohort(X, discovery=co.Record(run, final=run.initial))
+
+
+def test_changed_cleaned_draws_are_a_distinct_experiment(run):
+    other = experiment(change_cleaned=True)
+    assert run.seed == other.seed and run.removed == other.removed
+    np.testing.assert_array_equal(run.initial.W, other.initial.W)
+    np.testing.assert_allclose(other.cleaned.W, [[.5], [.5]])
+    a, b = run.diagnostics.history, other.diagnostics.history
+    assert a.experiment_id != b.experiment_id
+    assert co.Record(a, experiment_id=b.experiment_id) == b
+    mixed = co.Record(run.diagnostics, cleaned=other.cleaned.diagnostics)
+    with pytest.raises(ValueError, match="history"):
+        co.verify(X, W=other.cleaned.W, diagnostics=mixed, pass_name="cleaned")
+
+
+def test_screen_trace_without_exposures(run):
+    d = run.diagnostics
+    a, b = d.screen.evidence
+    test, = b.tests
+    for change in (dict(initial_gini=0., stop="gate"), dict(stop="gate"),
+                   dict(tests=[test, test]), dict(tests=[]),
+                   dict(tests=[co.Record(test, decrease=.05)]),
+                   dict(tests=[co.Record(test, gini=None)])):
+        bad = co.Record(d.screen, evidence=(a, co.Record(b, **change)))
+        with pytest.raises(ValueError, match="screen"):
+            co.verify(X, diagnostics=co.Record(d, screen=bad), W=run.final.W, pass_name="cleaned")
+    for change in (dict(gate=.64), dict(decrease=.04), dict(fraction=.21), dict(limit=2),
+                   dict(proposed=()), dict(outcome="no proposals")):
+        bad = co.Record(d.screen, **change)
+        with pytest.raises(ValueError, match="screen"):
+            co.verify(X, diagnostics=co.Record(d, screen=bad), W=run.final.W, pass_name="cleaned")
+
+
+def test_screen_trace_against_exposures(run):
+    d = run.diagnostics
+    a, b = d.screen.evidence
+    changed = co.Record(d.screen, evidence=(co.Record(a, initial_gini=.5), b))
+    bad = co.Record(run, diagnostics=co.Record(d, screen=changed))
+    with pytest.raises(ValueError, match="screen"):
+        co.verify(X, discovery=bad, pass_name="cleaned")
+
+
+def test_standalone_cleaned_history(run):
+    d = run.cleaned.diagnostics
+    subset = co.Matrix(X[:, KEEP], positions=KEEP)
+    changed = co.Record(d.history, initial_rank=3, initial_components=(0, 1, 2))
+    with pytest.raises(ValueError, match="initial rank"):
+        co.verify(subset, W=run.final.W, diagnostics=co.Record(d, history=changed), pass_name="cleaned")
+    d = co.Record(d, history={k: v for k, v in d.history.items() if k != "initial_id"})
+    assert co.verify(subset, W=run.final.W, diagnostics=d, pass_name="cleaned").scope == "selected"
+    with pytest.raises(ValueError):
+        co.verify(X, W=run.final.W, diagnostics=d, pass_name="cleaned")
+
+
+@pytest.mark.parametrize("cols", [None, ("Z", "B", 1, "1")])
+def test_positions_across_population_changes(cols, tmp_path):
+    positions, survivors = (10, 20, 30, 40), (10, 30, 40)
+    x = co.Matrix(X, cols=cols, positions=positions)
+    result = experiment(x)
+    assert result.initial.positions == positions and result.final.positions == survivors
+    assert result.removed[0].position == 20 and result.removed[0].specimen == x.cols[1]
+    assert result.diagnostics.screen.evidence[1].tests[0].position == 20
+    out = co.save(result, tmp_path/"discovery")
+    h = co.read_matrix(out/"cleaned-exposures.tsv")
+    assert h.positions == survivors and h.cols == result.final.specimens
+    d = co.load_diagnostics(out/"diagnostics.json")
+    assert d.history.original_positions == positions
+    full = co.verify_cohort(x, discovery=co.load(out)).cleaned
+    assert full.X.cols == h.cols and full.positions == survivors
+    args = dict(W=result.final.W, H=h, diagnostics=d, pass_name="cleaned")
+    selected = co.Matrix(X[:, KEEP], cols=h.cols if cols else None, positions=survivors)
+    assert co.verify(selected, **args).scope == "selected"
+    if cols:
+        assert co.verify(co.Matrix(X[:, KEEP], cols=h.cols), **args).scope == "selected"
+    for bad in (co.Matrix(X, cols=cols, positions=(11, 22, 33, 44)),
+                co.Matrix(X[:, KEEP], cols=h.cols if cols else None, positions=(10, 30, 41))):
+        with pytest.raises(ValueError):
+            co.verify(bad, **args)
+    with pytest.raises(ValueError):
+        co.verify(x, **(args | dict(H=co.Matrix(h.values, cols=h.cols if cols else None,
+                                               positions=(10, 20, 30)))))
+
+
+def test_initial_positions_increasing():
+    x = co.Matrix(X, positions=(2, 3, 1, 4))
+    for func in (co.discover, co.discover_cohort):
+        with pytest.raises(ValueError, match="positions"):
+            func(x, min_rank=1, max_rank=1, replicates=1, max_iter=1)
+
+
+def test_trailing_removal_still_requires_positions():
+    run = experiment(last=True)
+    positions = (0, 1, 2)
+    assert run.removed[0].position == 3
+    args = dict(W=run.final.W, diagnostics=run.diagnostics, pass_name="cleaned")
+    x = co.Matrix(X[:, KEEP], positions=positions)
+    assert co.verify(x, H=co.Matrix(run.final.H, positions=positions), **args).scope == "selected"
+    with pytest.raises(ValueError, match="exposure"):
+        co.verify(x, H=run.final.H, **args)
+    with pytest.raises(ValueError, match="positions"):
+        co.verify(X[:, KEEP], **args)
+
+
+def test_equal_ratios_survive_standalone_trace_check(tmp_path):
+    # Sequential binary64 accumulation can put a true zero Gini just below zero.
+    x = np.tile([[3], [1]], (1, 5))
+    r = co.discover_cohort(x, max_rank=1, max_iter=1, replicates=1, seed=3)
+    d = co.load_diagnostics(co.save(r, tmp_path/"equal")/"diagnostics.json")
+    assert d.screen.evidence[0].stop == "gate"
+    assert co.verify(x, diagnostics=d, W=r.initial.W).scope == "full"
+    assert co.verify_cohort(x, discovery=r).cleaned is None
+
+
+@pytest.mark.parametrize("key", ["solver", "generator", "sampling", "ordering", "streams"])
+def test_cohort_header_conventions(run, key):
+    bad = co.Record(run.diagnostics, **{key: "unknown"})
+    with pytest.raises(ValueError, match="convention"):
+        co.verify(X, W=run.final.W, diagnostics=bad, pass_name="cleaned")
+
+
+def test_adapted_producer_does_not_recompute_probabilities(monkeypatch):
+    import cornetto.selection as selection
+
+    r = co.discover(X, seed=2, max_rank=2, replicates=3, max_iter=2,
+                    filter="distribution", selection="plateau", tail_percentile=75)
+    d = co.Record(r.diagnostics, producer=co.Record(r.diagnostics.producer, version="another-build"))
+    monkeypatch.setattr(selection, "compare", lambda *args: pytest.fail("probabilities recomputed"))
+    assert co.verify(X, W=r.W, diagnostics=d).warnings[0].kind == "version"
+
+
+def test_named_single_pass_and_screen_with_source_positions(tmp_path):
+    x = co.Matrix(X, cols=(2, "2", "Z", "B"), positions=(10, 20, 30, 40))
+    r = co.discover(x, seed=2, max_rank=1, max_iter=2, replicates=1)
+    path = co.save(r, tmp_path/"single")
+    h = co.read_matrix(path/"exposures.tsv")
+    assert h.cols == r.specimens and h.positions == x.positions
+    obs = co.verify(co.Matrix(X, cols=x.cols), W=r.W, H=h, diagnostics=r.diagnostics)
+    assert obs.positions == obs.X.positions == x.positions
+    screen = co.screen(x, [[1, 100, 1, 1]])
+    assert screen.proposed[0].position == 20 and screen.proposed[0].specimen == "2"
+
+
+def test_typed_indices_and_control_flags(run):
+    d = run.initial.diagnostics
+    for changed in (dict(selected_rank=True), dict(fallback=False),
+                    dict(specimen_limit=0), dict(tested_ranks=(True, 2))):
+        with pytest.raises(ValueError):
+            co.verify(X, diagnostics=co.Record(d, selection=co.Record(d.selection, **changed)),
+                      W=run.initial.W, pass_name="initial")
+
+
+@pytest.mark.parametrize("change", [
+    dict(fits=((True, 0, ("U",)),)), dict(fits=((1, False, ("P",)),)),
+    dict(fits=((0, 0, ()),)), dict(fits=((2, 2, ("U",)),)),
+    dict(fits=((2, 0, ("P",)), (2, 0, ("V",)))),
+    dict(fits=((1, 0, ("P", "P")),)), dict(fits=((1, 1, ("p",)),)),
+    dict(references=(2, 2)), dict(references=(1,)), dict(references=(3,)),
+    dict(references=(True,)), dict(extra=()),
+])
+def test_supplied_draw_declarations(run, change):
+    d = run.initial.diagnostics
+    altered = co.Record(d, supplied=co.Record(d.supplied, **change))
+    with pytest.raises(ValueError, match="initial pass"):
+        co.verify(X, diagnostics=altered, W=run.initial.W, pass_name="initial")
+
+
+def test_bootstrap_declaration_and_eligibility(run):
+    d = run.initial.diagnostics
+    disabled = co.Record(d, settings=co.Record(d.settings, bootstrap=False))
+    with pytest.raises(ValueError, match="bootstrap"):
+        co.verify(X, W=run.initial.W, diagnostics=disabled, pass_name="initial")
+    fixed = co.discover(X, min_rank=2, max_rank=2, bootstrap=False, seed=1, max_iter=1, replicates=1)
+    assert co.verify(X, discovery=fixed).rank == 2
+    bad = co.Record(fixed.diagnostics, supplied=dict(fits=(), references=(2,)))
+    with pytest.raises(ValueError, match="reference"):
+        co.verify(X, diagnostics=bad, W=fixed.W)
+
+
+@pytest.mark.parametrize("x, valid", [
+    ([[.1, .2], [.2, .1]], False), ([[2**63, 1], [0, 1]], False),
+    ([[.1, 1], [.2, 1]], True),
+])
+def test_recorded_bootstrap_trials(x, valid):
+    r = co.discover(x, bootstrap=False, seed=2, max_rank=1, replicates=1, max_iter=1)
+    assert co.verify(x, discovery=r).scope == "full"
+    d = co.Record(r.diagnostics, settings=co.Record(r.settings, bootstrap=True))
+    # Without supplied draws the marker cannot establish which mode ran.
+    if valid:
+        assert co.verify(x, W=r.W, diagnostics=d).scope == "full"
+    else:
+        with pytest.raises(ValueError, match="trial|bootstrap"):
+            co.verify(x, W=r.W, diagnostics=d)
+
+
+@pytest.mark.parametrize("name", ["initial", "cleaned"])
+def test_failures_identify_the_pass_and_fit(run, name):
+    d = run.diagnostics
+    observed = d[name]
+    row = observed.ranks[1]
+    bad_fit = co.Record(row.replicates[1], total_error=1e120)
+    for changed, expected in [
+        (co.Record(row, total_error=1e120), "rank 2.*total"),
+        (co.Record(row, replicates=(row.replicates[0], bad_fit)), "rank 2.*replicate 1.*total"),
+    ]:
+        altered = co.Record(observed, ranks=(observed.ranks[0], changed))
+        with pytest.raises(ValueError, match=f"{name} pass.*{expected}"):
+            co.verify(X, diagnostics=co.Record(d, **{name: altered}),
+                      W=run.initial.W, pass_name="initial")
+    with pytest.raises(ValueError, match=f"{name} pass.*exposures"):
+        co.verify_cohort(X, discovery=co.Record(run, **{name: co.Record(run[name], H=run[name].H+1)}))
+
+
+def test_total_error_reduction_does_not_require_pairwise_identity():
+    from cornetto.verification import _check_errors
+
+    errors = np.r_[1., np.full(4096, 2.**-54)]
+    sequential = np.add.accumulate(errors)[-1].item()
+    assert sequential != errors.sum()
+    for total in (sequential, errors.sum().item()):
+        _check_errors(errors, total, len(errors))
+    with pytest.raises(ValueError, match="total"):
+        _check_errors(errors, 1.01, len(errors))
+
+
+def test_incompatible_and_compatible_producers(run):
+    r = run.initial
+    d = r.diagnostics
+    for key in ("arithmetic", "solver"):
+        altered = co.Record(d, producer=co.Record(d.producer, **{key: "unknown"}))
+        with pytest.raises(ValueError, match=key):
+            co.verify(X, W=r.W, diagnostics=altered, pass_name="initial")
+    producer = co.Record(d.producer, python="another-build")
+    checked = co.verify(X, W=r.W, diagnostics=co.Record(d, producer=producer), pass_name="initial")
+    warning, = checked.warnings
+    assert warning.kind == "version" and warning.observed == producer
+    assert warning.executing.python == d.producer.python

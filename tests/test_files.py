@@ -1,0 +1,118 @@
+"""Public CLI, verification and independent evidence checks."""
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+import cornetto as co
+from cornetto.cli import main
+
+EXAMPLES = Path(__file__).parent.parent / "examples"
+
+
+def test_cli_discovery_screen_cohort_fit(tmp_path):
+    counts = str(EXAMPLES / "counts.tsv")
+    def cli(command, *args):
+        path = tmp_path / command
+        main([command, "--counts", counts, "--out", str(path), *args])
+        return co.load(path)
+    fast = ("--settings", str(EXAMPLES / "short.json"), "--seed", "17", "--workers", "2")
+    single = cli("discover", *fast, "--no-bootstrap", "--burden-multiplier", "none")
+    assert single.settings.bootstrap is False and single.settings.burden_multiplier is None
+    result = cli("cohort", *fast)
+    assert result.cleaned is None
+    proposed = cli("screen", "--exposures", str(tmp_path / "discover" / "exposures.tsv"))
+    assert not proposed.removed
+    fitted = cli("fit", "--prepared", counts, "--rank", "1", "--max-iter", "2")
+    assert fitted.iterations == 2
+
+
+def test_files_typed_positions(tmp_path):
+    path = tmp_path / "counts.tsv"
+    path.write_text("id\t1\t1\na\t1\t2\nb\t3\t4\n")
+    with pytest.raises(ValueError):
+        co.read_matrix(path)
+    meta = Path(str(path) + ".json")
+    meta.write_text(json.dumps(dict(cols=[1,"1"], positions=[1,3])))
+    counts = co.read_matrix(path)
+    assert counts.cols == (1,"1") and counts.positions == (1,3)
+    path.write_text("id\t1\t1\na\t1\t2\nb\t3\t9007199254740993\n")
+    with pytest.raises(ValueError):
+        co.read_matrix(path)
+    path.write_text("id\t1\t1\na\t1\t2\nb\t3\t\n")
+    with pytest.raises(ValueError):
+        co.read_matrix(path)
+
+
+def test_verify_rejects_conflicting_history_and_axes():
+    x = co.Matrix([[2,3],[2,1]], cols=("a","b"))
+    r = co.discover(x, max_rank=1, replicates=1, max_iter=2, seed=3)
+    d = r.diagnostics
+    h = co.Matrix(r.H, cols=("b","a"))
+    for bad in (co.Record(d, col_named=False),
+                co.Record(d, specimens=("A","B"), history=co.Record(d.history, original_specimens=("A","B"))),
+                co.Record(d, ranks=(co.Record(d.ranks[0], replicates=(None,)),))):
+        with pytest.raises(ValueError):
+            co.verify(x, W=r.W, diagnostics=bad)
+    with pytest.raises(ValueError):
+        co.verify(x, W=r.W, H=h, diagnostics=co.Record(d, H_id=co.fingerprint(h)))
+    with pytest.raises(ValueError):
+        co.verify(x, discovery=co.Record(r, components=(False,)))
+    with pytest.raises(ValueError):
+        co.verify(x, discovery=co.Record(r, H=r.H+.1))
+    newer = co.Record(d, producer=co.Record(d.producer, version="0.1.1"))
+    assert co.verify(x, W=r.W, diagnostics=newer).warnings[0].kind == "version"
+
+
+def test_verified_screen_completed():
+    x = np.ones((2, 2))
+    d = co.discover_cohort(x, seed=10, max_rank=1, replicates=1, max_iter=1)
+    for screen in (co.Record(d.diagnostics.screen, completed=False),
+                   co.Record(d.diagnostics.screen, proposed=(co.Record(position=123),))):
+        with pytest.raises(ValueError):
+            co.verify(x, W=d.final.W, diagnostics=co.Record(d.diagnostics, screen=screen))
+
+
+def test_nested_mask_and_logical_matrix_identity():
+    from scipy.sparse import csr_array
+
+    values = [[0, 1], [2, 0]]
+    dense = co.Matrix(values)
+    sparse = co.Matrix(csr_array(values))
+    assert co.fingerprint(dense) == co.fingerprint(sparse)
+    with pytest.raises(ValueError, match="masked"):
+        co.Matrix([np.ma.array([1, 2], mask=[False, True])])
+
+
+def test_explicit_positional_training_axis_survives_export(tmp_path):
+    x = co.Matrix([[3, 3, 3], [1, 1, 1]], positions=(0, 2, 3))
+    r = co.discover(x, max_rank=1, replicates=1, max_iter=2, seed=3)
+    path = co.save(r, tmp_path/"discovery")
+    h = co.read_matrix(path/"exposures.tsv")
+    assert h.cols == (0, 2, 3) and not h.col_named
+    assert co.verify(x, W=r.W, H=h, diagnostics=r.diagnostics).X.cols == x.cols
+    for key in ("sampling", "generator", "streams", "ordering"):
+        bad = co.Record(r.diagnostics, **{key: "unknown"})
+        with pytest.raises(ValueError, match="unsupported"):
+            co.verify(x, W=r.W, diagnostics=bad)
+
+
+@pytest.mark.parametrize("token", ["9007199254740993", "9007199254740993.0",
+                                   "9007199254740993e0", "-1e-400", "1e-400", "1e400", "nan"])
+def test_cli_numeric_token_context(tmp_path, token, capsys):
+    x = tmp_path / "input.tsv"
+    x.write_text(f"id\tx\na\t{token}\nb\t1\n")
+    with pytest.raises(SystemExit):
+        main(["discover", "--counts", str(x), "--out", str(tmp_path/"bad")])
+    assert "input.tsv line 2 column 2" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("token,expected", [(".125", 1.125), ("9007199254740992.0", 2**53 + 1),
+                                            ("9007199254740994e0", 2**53 + 3)])
+def test_cli_fractional_and_integral_observations(tmp_path, token, expected):
+    x = tmp_path / "input.tsv"
+    x.write_text(f"id\tx\na\t{token}\nb\t1\n")
+    main(["discover", "--counts", str(x), "--replicates", "1", "--max-iter", "2",
+          "--out", str(tmp_path/"good"), "--seed", "1"])
+    assert co.load(tmp_path/"good").diagnostics.burdens == (expected,)

@@ -6,7 +6,7 @@
 
 Cornetto learns recurring patterns of mutations from a cohort of tumors. It then estimates how much each pattern contributes to each tumor. A study of APOBEC-associated mutagenesis, for example, might ask whether two patterns can be distinguished and whether the same patients show high activity of both. Those questions depend on different parts of the analysis.
 
-This guide follows the counts through [Cornetto](README.md), an independent, from-scratch implementation of the [Cornet model and MuSiCal’s consensus, rank selection and outlier screening methods](README.md#original-methods-and-software). It connects equations and source code to what a researcher can infer from each output. For a comparison with the published algorithm and its implementation in Sonata and MuSiCal, see [How Cornet and Cornetto differ](cornetto-method-comparison.md).
+This guide follows the counts through [Cornetto](README.md), an independent, from-scratch implementation of the [Cornet model and MuSiCal’s consensus, rank selection and outlier screening methods](README.md#original-methods). It connects equations and source code to what a researcher can infer from each output. For a comparison with the published algorithm and its implementation in Sonata and MuSiCal, see [How Cornet and Cornetto differ](cornetto-method-comparison.md).
 
 | Start with a research question | Follow the computation |
 |---|---|

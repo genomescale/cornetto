@@ -4,7 +4,7 @@
 model for discovering co-occurring mutational signatures and MuSiCal's
 methods for consensus building, rank selection and outlier screening.
 
-## Original methods and software
+## Original methods
 
 Please credit the original authors when using these methods. The first two
 authors of each paper contributed equally.
@@ -17,11 +17,6 @@ authors of each paper contributed equally.
   and Peter J. Park.
   [Correlation-aware discovery of co-occurring mutational signatures in cancer](https://doi.org/10.64898/2026.09.14.751548).
   *bioRxiv* preprint (2026).
-- **Original software** — Hu Jin and Doga C. Gulhan developed
-  [MuSiCal](https://github.com/parklab/MuSiCal).
-  [Benedikt Geiger](https://pypi.org/project/sonata-tools/) implemented
-  Cornet in [Sonata](https://github.com/parklab/Sonata), and Hu Jin
-  integrated Cornet into MuSiCal.
 
 ## Method guides
 

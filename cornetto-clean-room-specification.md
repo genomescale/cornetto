@@ -362,6 +362,8 @@ There is no intercept, penalty or constraint on the sum of the coefficients. The
 
 When numerical uncertainty about a coefficient's sign could change a decision, recheck the disputed fit, for example by testing a restricted solution against the [optimality conditions](#mathematical-consistency-checks) on the full basis. If the sign remains unresolved, identify the sample and component and withhold the affected decision. Detailed optimality checks are useful in verification and for suspect results. Routine fits need no second optimization or proof of uniqueness.
 
+**Refinement and termination.** Refinement must terminate with a nonnegative solution satisfying the optimality conditions on all columns of the original NNLS problem, or report failure. A restricted optimum can still admit improvement by a column fixed at zero. If refinement cycles without progress, recover with a different step or solution method, or report the [failed solve](#failure-semantics). Revisiting the same set of columns can be legitimate if the fit has progressed. Do not accept an unresolved iterate or introduce an exposure cutoff to break a cycle. See the [required checks](#nnls-refinement-checks) and [optional boundary guidance](#feasible-steps-in-nnls-refinement).
+
 **Equally optimal exposures.** All exact solutions give the same reconstructed counts. When the coefficients themselves are nonunique, use a deterministic solution for a fixed profile order and numerical environment. A solution whose positive coefficients correspond to linearly independent columns is preferable for screening, but several such solutions can exist. Record the order and solution convention and flag known alternatives that change a decision. Agreement on the reconstruction alone cannot guarantee identical removals.
 
 ### Reconstruction error
@@ -644,6 +646,37 @@ $$
 
 to appropriate numerical accuracy. Use these conditions to verify test solutions and investigate questionable fits. Where coefficients are unique, also check their zero pattern. With linearly dependent profiles, reconstructions and optimality can agree while the [screening decision](#exposure-support-and-screening) differs. A separate proof of uniqueness for every projection is unnecessary.
 
+### NNLS refinement checks
+
+**Required projection.** For this isolated exposure fit, the columns of $W$ are profiles A, B, C and D in order. Use the original count vector $x$.
+
+$$
+W=\frac{1}{256}
+\begin{pmatrix}
+22&21&26&13\\
+19&25&1&26\\
+16&10&29&3\\
+199&200&200&214
+\end{pmatrix},
+\qquad x=(21,26,12,197)^\top.
+$$
+
+The columns are linearly independent. The unique solution and the gradient of $\tfrac12\lVert Wh-x\rVert_2^2$ at that solution are
+
+$$
+h=\frac{(56626944,694803200,0,0)^\top}{2973923},
+\qquad
+W^\top(Wh-x)=\frac{(0,0,3541045,6012109)^\top}{95165536}.
+$$
+
+The solve must succeed with positive exposures for A and B and exact zeros for C and D. Check the nonzero values and optimality to numerical accuracy. The fractions give reference values without requiring rational arithmetic.
+
+**Exercise refinement.** An ordinary solve can find the optimum immediately and bypass refinement. If refinement accepts an initial support, also start it from A alone at its single-column optimum $h=(5164928/20351,0,0,0)^\top$, with all four columns available. It must recover the same solution. This check requires no public option for specifying a starting point.
+
+For example, admitting the omitted column with the most negative gradient and dropping all nonpositive trial coefficients at once can cycle through the sets $A\to AD\to ABD\to B\to BC\to ABC\to A$, even in exact arithmetic. On the trial with A, B and D, both A and D have negative trial values. D reaches zero first. Keeping A and B and solving again gives the optimum. Other solution paths are valid.
+
+**Simultaneous boundary hits.** For implementations using [first-boundary steps](#feasible-steps-in-nnls-refinement), test the step from $h=(2,4,4,0)^\top$ toward $u=(-1,-2,-1,1)^\top$ separately. A and B reach zero together at $\alpha=2/3$. C would reach zero at $4/5$. The boundary vector is $(0,0,2/3,2/3)^\top$, so both C and D remain positive for the next solve.
+
 ### A sweep with moving embeddings
 
 This isolated fit exercises both embedding passes and the order of updates. Use $F=N=K=2$, $D=1$, $Y=Z$ and the following supplied initial state. The rows of $Z$ and $P$ are channels. Start with zero offsets and $\tau=1$. Set the iteration cap and check interval to one.
@@ -804,6 +837,19 @@ Test the screen on each supplied exposure matrix. An end-to-end comparison also 
 The techniques in this section are optional. Their usefulness depends on the number of specimens, the ranks under study and the available numerical methods. The scientific decisions, failure conditions and [required results](#required-results) apply whichever techniques are used.
 
 **Summation.** Exact integer burdens can be computed once when preparing the input. Accurate summation is useful for occasional floating-point totals, dot products and successive prefixes of short sequences. Repeated matrix products and reductions in the gradient and curvature calculations can remain vectorized in binary64. A useful test of more costly accumulation is whether it improves decisions on representative data. For example, rounding at a [Gini boundary](#worked-screen-and-verification) can trigger a second discovery. The [reference arithmetic](#gini-boundary-arithmetic) addresses that calculation specifically.
+
+### Feasible steps in NNLS refinement
+
+An active-set method can admit a column that improves the fit and solve unconstrained least squares on the enlarged set. Several coefficients of the trial solution $u$ can be negative. Each would reach zero at a potentially different point along the segment from the last feasible solution $h$ to $u$.
+
+One option when any $u_j<0$ is to take the largest feasible step along that segment,
+
+$$
+\alpha=\min_{j:\,u_j<0}\frac{h_j}{h_j-u_j},
+\qquad h_{\mathrm{next}}=h+\alpha(u-h).
+$$
+
+Use the same column order for both vectors, with zero for a newly admitted column in $h$. Set all coefficients reaching zero together at the first boundary to zero and solve again on the remaining columns. A later optimality check can readmit a column. A coefficient still positive at the boundary can remain in the fit even if its trial value was negative. A zero-length step calls for a change in the working set or another way to make progress. Other NNLS methods can satisfy the same [projection checks](#nnls-refinement-checks).
 
 ### Reuse the sampling distributions
 

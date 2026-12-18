@@ -115,6 +115,10 @@ and in settings.
 
 ## Result directory and format 2
 
+Cornetto checks `--out` before reading inputs or running an analysis.
+An existing file, directory or symbolic link, including a dangling link,
+blocks the run. Cornetto checks the destination again when saving.
+
 `save(result, path)` writes to a private temporary sibling directory and renames it
 after all files succeed. Use a new output name. A failed attempt cannot
 publish a partial result as complete. On POSIX the result directory keeps

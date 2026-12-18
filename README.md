@@ -8,6 +8,8 @@ Optional screening can remove concentrated outliers and repeat discovery once.
 This is an independent implementation of the
 [clean-room specification](cornetto-clean-room-specification.md).
 [Conformance tests and benchmark results](docs/numerics.md) cover the numerical core.
+[Discovery performance](docs/performance.md) describes workspace reuse,
+worker scheduling, compilation and the profiling commands.
 
 ## Quick start
 
@@ -49,7 +51,8 @@ print(checked.scope, checked.positions)
 | `discover_cohort(X)` | `cohort --counts X.tsv` | Initial pass, screen, optional cleaned pass and final estimate. |
 | `defaults()` | `defaults` | Obtain all scientific settings without fitting. |
 
-All analysis commands require `--out NEW_DIRECTORY`. Run a command with
+All analysis commands require `--out NEW_DIRECTORY`. The CLI checks for
+an existing destination before fitting. Run a command with
 `--help` for individual overrides. Use a JSON object with the Python keyword
 names for `--settings`. CLI overrides take precedence. For example,
 `--no-bootstrap --normalize --burden-multiplier none` means retain the original
@@ -73,7 +76,9 @@ keyword arguments. Supply each named choice as a scalar string, with
 `None` or a custom metric accepted where indicated. Zero-dimensional and
 length-one arrays are invalid choices. `seed` is an unsigned 64-bit integer,
 generated when omitted.
-`workers` defaults to one. `detail=True` retains internal arrays for all fits.
+`workers` defaults to one. With multiple workers, fits can overlap across
+two adjacent ranks and the coordinator can compute a summary while the
+pool runs. `detail=True` retains internal arrays for all fits.
 
 | Setting | Choices |
 | --- | --- |

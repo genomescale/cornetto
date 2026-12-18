@@ -11,6 +11,8 @@ from .data import _has_mask, _numeric
 from .optimizer import project
 
 REFERENCE_COUNT = 50
+# Below this size, dispatch can take longer than building the reference tree.
+_PARALLEL_PROFILES = 100
 
 
 def assignment(cost):
@@ -24,6 +26,17 @@ def assignment(cost):
     n, m = cost.shape
     if n > m:
         raise ValueError("assignment requires finite costs and at least as many columns as rows")
+    return _assignment(cost)
+
+
+def _assignment(cost):
+    """Assign validated binary64 costs, including internal distance blocks."""
+    n, m = cost.shape
+    # If the first minimum in each row uses a distinct column, this attains
+    # the row-wise lower bound and is already lexicographically first.
+    first = cost.argmin(axis=1)
+    if np.bincount(first).max() == 1:
+        return first
     ratios = [[x.as_integer_ratio() for x in row] for row in cost.tolist()]
     scale = max((d for row in ratios for _, d in row), default=1)
     radix = m + 1
@@ -322,20 +335,31 @@ def _cut(merges, k):
 def _aligned(distance, k, method):
     """Propagate optimal assignments from retained fit zero along a star or MST."""
     count = len(distance) // k
+    if method == "first":
+        groups = [[j] for j in range(k)]
+        for i in range(1, count):
+            for group, column in zip(groups, _assignment(distance[:k, i*k:(i+1)*k]), strict=True):
+                group.append(i*k + int(column))
+        return groups
+
     matches = []
-    for i in range(count if method == "mst" else 1):
+    for i in range(count):
         for j in range(i + 1, count):
             cost = distance[i*k:(i+1)*k, j*k:(j+1)*k]
-            columns = assignment(cost)
+            columns = _assignment(cost)
             weight = sum(Fraction(float(cost[r, c])) for r, c in enumerate(columns))
             matches.append((weight, i, j, columns))
     labels = np.arange(count)
     neighbors = [[] for _ in range(count)]
+    remaining = count - 1
     for _, i, j, columns in sorted(matches):
         if labels[i] != labels[j]:
             labels[labels == labels[j]] = labels[i]
             neighbors[i].append((j, columns))
             neighbors[j].append((i, np.argsort(columns)))
+            remaining -= 1
+            if not remaining:
+                break
     order = {0: np.arange(k)}
     pending = [0]
     while pending:
@@ -384,7 +408,7 @@ def gap_choice(gap, spread):
     return int(passing[0]) + 1 if passing.size else len(gap)
 
 
-def consistency(pooled, metric, kmax, rng, references=None):
+def consistency(pooled, metric, kmax, rng, references=None, *, reference_map=map):
     """Compute unlogged gaps using one hierarchy per population, in draw order."""
     limit = gap_size(pooled.shape[1], kmax)
     lower = pooled.min(axis=1, keepdims=True)
@@ -398,20 +422,28 @@ def consistency(pooled, metric, kmax, rng, references=None):
             label = f"gap metric {metric.name!r}, " if hasattr(metric, "name") else ""
             raise ArithmeticError(f"{label}{name} population: {exc}") from exc
 
-    observed = curve(pooled, "observed")
-    differences = np.empty((REFERENCE_COUNT, limit))
-    for i in range(REFERENCE_COUNT):
+    def population(i):
         if supplied is None:
-            draws = rng.random(pooled.shape)
-        else:
-            raw = next(supplied, None)
-            if _has_mask(raw) or np.asarray(raw).dtype.kind not in "fiu":
-                raise ValueError(f"missing or invalid reference {i} draws")
-            draws = np.asarray(raw, dtype=np.float64)
-            if (draws.shape != pooled.shape or not np.isfinite(draws).all()
-                    or np.any(draws < 0) or np.any(draws > 1)):
-                raise ValueError(f"invalid reference {i} draws")
-        differences[i] = curve(lower + span * draws, f"reference {i}") - observed
+            return lower + span * rng.random(pooled.shape)
+        raw = next(supplied, None)
+        if _has_mask(raw) or np.asarray(raw).dtype.kind not in "fiu":
+            raise ValueError(f"missing or invalid reference {i} draws")
+        draws = np.asarray(raw, dtype=np.float64)
+        if (draws.shape != pooled.shape or not np.isfinite(draws).all()
+                or np.any(draws < 0) or np.any(draws > 1)):
+            raise ValueError(f"invalid reference {i} draws")
+        return lower + span * draws
+
+    observed = curve(pooled, "observed")
+    # Keep user callbacks and supplied iterators strictly sequential. Generate
+    # random populations on the coordinator in the same order for all workers.
+    if supplied is not None or callable(metric) or pooled.shape[1] < _PARALLEL_PROFILES:
+        reference_map = map
+    populations = (population(i) for i in range(REFERENCE_COUNT))
+    names = (f"reference {i}" for i in range(REFERENCE_COUNT))
+    differences = np.empty((REFERENCE_COUNT, limit))
+    for i, values in enumerate(reference_map(curve, populations, names)):
+        differences[i] = values - observed
     if supplied is not None and any(True for _ in supplied):
         raise ValueError(f"expected exactly {REFERENCE_COUNT} references")
     with np.errstate(over="ignore", under="ignore", invalid="ignore"):
@@ -434,7 +466,8 @@ def stability(scores, supports, fraction, settings):
                 retained_fraction=fraction, stable=bool(stable))
 
 
-def summarize_rank(X, rank, fits, settings, rng, kmax, *, search=True, references=None):
+def summarize_rank(X, rank, fits, settings, rng, kmax, *, search=True, references=None,
+                   reference_map=map):
     retained, filter_evidence = retain(fits, settings)
     pooled = np.concatenate([fits[i]["W"] for i in retained], axis=1)
     groups, scores = group_profiles(pooled, rank, settings["consensus"])
@@ -463,7 +496,8 @@ def summarize_rank(X, rank, fits, settings, rng, kmax, *, search=True, reference
         if rank == 1:
             result["optimal_groups"] = 1
         else:
-            result.update(consistency(pooled, settings["gap_distance"], kmax, rng, references))
+            result.update(consistency(pooled, settings["gap_distance"], kmax, rng, references,
+                                      reference_map=reference_map))
     return result
 
 

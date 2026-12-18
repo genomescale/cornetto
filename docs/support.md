@@ -2,7 +2,7 @@
 
 Some operations use the signs of individual NNLS coefficients. For example,
 counting an exact zero as a positive exposure can change a Gini screen or a
-bootstrap assignment frequency. Both packages use the same support check in
+bootstrap assignment frequency. Both packages use the same scalar support check in
 [`numerics.py`](../src/cornetto/numerics.py). It never thresholds an exposure.
 Score-only trial projections in Libretto can skip this check.
 
@@ -35,6 +35,30 @@ Otherwise test whether the Gram matrix minus the required bound times the
 identity admits a Cholesky factorization. This is a numerical screen for
 ordinary binary64 arithmetic. An uncertain result invokes the exact solver.
 
+## Checking several Cornetto specimens together
+
+For two or more profiles, Cornetto solves once per specimen in input order
+and shares the reconstruction and gradient products across specimens.
+Each active Gram matrix is a principal submatrix of the full profile Gram
+matrix. Its smallest eigenvalue is therefore at least the smallest eigenvalue
+of the full matrix. Cornetto estimates a common lower bound by subtracting
+twice the scalar rounding margin from this full-matrix eigenvalue.
+
+The batch check requires active gradients within half their rounding
+allowances. Twice the largest allowance times the square root of the rank
+then bounds the active gradient norm. The same two inequalities above
+apply, reserving twice the rounding allowance for each inactive gradient.
+Specimens with small margins, or an unreliable or unavailable eigenvalue
+bound, go through the original scalar check and exact repair if required.
+The scalar check forms its own matrix-vector product to preserve the
+rounding used in individual solves.
+
+One-component fits and batches with any target that needs power-of-two
+rescaling use the scalar path throughout. The
+[projection tests](../tests/test_batch_projection.py) compare support to
+exact rational solutions and check both paths at one-step perturbations,
+nearly dependent profiles and nonunique optima.
+
 ## Ambiguous solutions
 
 Refinement uses the supplied binary64 entries as dyadic rationals. It checks
@@ -48,7 +72,8 @@ raises an error.
 
 ## Measurements on 17 December 2026
 
-These observations use Python 3.12.2, NumPy 2.5.5, SciPy 1.18.1 and Numba
+These observations predate Cornetto's batch check. They use Python 3.12.2,
+NumPy 2.5.5, SciPy 1.18.1 and Numba
 0.68.1 on arm64 macOS. From the paired workspace root, use the existing
 environment and the default settings.
 

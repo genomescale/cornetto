@@ -252,6 +252,29 @@ def test_gini_sequential_order_and_screen_constants():
     assert d.evidence[0].proposals == (4,)
 
 
+def test_large_screen_preserves_order_and_sequential_prefix_arithmetic():
+    rng = np.random.default_rng(113)
+    totals = rng.integers(100, 500, 1000)
+    h = rng.random(len(totals))
+    h[[87, 350]] = 100 * totals[[87, 350]]
+    evidence, = co.screen(totals[None, :], h[None, :]).diagnostics.evidence
+    order = sorted(range(len(totals)), key=lambda i: h[i] / totals[i])
+
+    def gini():
+        total = numerator = 0.
+        for i, j in enumerate(order, 1):
+            ratio = float(h[j]) / int(totals[j])
+            total += ratio
+            numerator += (2*i - len(order) - 1) * ratio
+        return (1. / (len(order) * total)) * numerator
+
+    assert evidence.initial_gini == gini()
+    assert evidence.tests[0].position == 350
+    for item in evidence.tests:
+        assert item.position == order.pop()
+        assert item.gini == gini()
+
+
 def test_singleton_warning_automatic_only(tmp_path, capsys):
     from cornetto.cli import main
 
@@ -325,6 +348,7 @@ def test_prepare_once_per_population(monkeypatch):
     import cornetto.discovery as module
     calls = []
     original = module.fingerprint
+    sampling = module.sampling_columns
     x = co.Matrix([[3, 3], [1, 1]])
     digest = co.fingerprint(x)
 
@@ -338,13 +362,19 @@ def test_prepare_once_per_population(monkeypatch):
         calls.append("burden")
         return burdens(matrix)
 
+    def columns(matrix, masses):
+        calls.append("sampling")
+        return sampling(matrix, masses)
+
     monkeypatch.setattr(module, "fingerprint", count)
     monkeypatch.setattr(module, "burdens", totals)
+    monkeypatch.setattr(module, "sampling_columns", columns)
     for discover in (co.discover, co.discover_cohort):
         calls.clear()
-        discover(x, seed=0, max_rank=1, replicates=1, max_iter=2)
-        assert calls.count("identity") == calls.count("burden") == 1
+        discover(x, seed=0, max_rank=2, replicates=3, max_iter=2)
+        assert calls.count("identity") == calls.count("burden") == calls.count("sampling") == 1
     calls.clear()
     fit = co.fit(x, 1, seed=0, max_iter=2)
     assert fit.diagnostics.Y_id == fit.diagnostics.X_id == digest
     assert calls.count("identity") == calls.count("burden") == 1
+    assert "sampling" not in calls

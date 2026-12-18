@@ -11,6 +11,37 @@ from cornetto.cli import main
 EXAMPLES = Path(__file__).parent.parent / "examples"
 
 
+@pytest.mark.parametrize("kind", ["file", "directory", "dangling link"])
+def test_cli_rejects_occupied_output_before_reading_inputs(tmp_path, kind, capsys):
+    out = tmp_path / "taken"
+    if kind == "file":
+        out.touch()
+    elif kind == "directory":
+        out.mkdir()
+    else:
+        out.symlink_to(tmp_path / "absent")
+    with pytest.raises(SystemExit) as exc:
+        main(["discover", "--counts", str(tmp_path / "missing.tsv"), "--out", str(out)])
+    assert exc.value.code == 2
+    assert f"output exists: {out}" in capsys.readouterr().err
+
+
+def test_cli_rechecks_output_after_analysis(tmp_path, monkeypatch, capsys):
+    out = tmp_path / "occupied-later"
+    counts = str(EXAMPLES / "counts.tsv")
+
+    def screen(x, h):
+        result = co.screen(x, h)
+        out.mkdir()
+        return result
+
+    monkeypatch.setattr("cornetto.cli.screen", screen)
+    with pytest.raises(SystemExit):
+        main(["screen", "--counts", counts, "--exposures", counts, "--out", str(out)])
+    assert f"output exists: {out}" in capsys.readouterr().err
+    assert not list(out.iterdir())
+
+
 def test_cli_discovery_screen_cohort_fit(tmp_path):
     counts = str(EXAMPLES / "counts.tsv")
     def cli(command, *args):

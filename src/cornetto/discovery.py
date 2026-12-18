@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import secrets
+from collections import deque
 from collections.abc import Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from uuid import uuid4
@@ -12,7 +13,7 @@ from threadpoolctl import threadpool_limits
 
 from .data import Matrix, Record, burdens, fingerprint, matrix, provenance, validate_seed
 from .numerics import SOLVER
-from .optimizer import run_fit
+from .optimizer import run_fit, sampling_columns
 from .screening import _removals, _screen, survivor_offsets
 from .selection import select_rank, summarize_rank
 from .settings import (CONVENTIONS, bootstrap_trials, defaults, draw_declarations, positive_int,
@@ -146,22 +147,73 @@ def _supplied(supplied, s, upper, pass_name):
     return dict(fits=declared, references=tuple(references))
 
 
-def _rank(x, k, s, controls, observed_burdens, trials, pool, gap_rng, pass_name, search, upper, detail, supplied):
-    def replicate(r):
+def _reference_curves(pool, workers, following, curve, populations, names):
+    """Keep fitting ahead of gap work, consuming both in deterministic order."""
+    queued = deque()
+    for population, name in zip(populations, names, strict=True):
+        # Queuing behind a whole rank can stall the summary. Make progress on
+        # the coordinator until the pool is free, then reuse it for references.
+        if following and not all(job.done() for job in following):
+            yield curve(population, name)
+            continue
+        following = ()
+        queued.append(pool.submit(curve, population, name))
+        if len(queued) == 2 * workers:
+            yield queued.popleft().result()
+    while queued:
+        yield queued.popleft().result()
+
+
+def _ranks(x, grid, s, controls, observed_burdens, trials, pass_name, detail, supplied):
+    columns = sampling_columns(x.values, observed_burdens) if s.bootstrap else None
+
+    def replicate(k, r):
         draws = supplied.get("fits", {}).get((k, r))
         try:
             fit = run_fit(x.values, k, r, s, _stream(controls.seed, 0, k, r),
-                          observed_burdens=observed_burdens, trials=trials, draws=draws)
+                          observed_burdens=observed_burdens, trials=trials, draws=draws, columns=columns)
             if detail:
                 return fit
             return {key: fit[key] for key in ("W", *_REPLICATE_FIELDS)}
         except (ValueError, ArithmeticError, RuntimeError) as e:
             raise type(e)(f"{pass_name} rank {k} replicate {r}: {e}") from e
 
-    fits = list(pool.map(replicate, range(s.replicates)))
+    workers = min(controls.workers, len(grid) * s.replicates)
+    pool = ThreadPoolExecutor(max_workers=workers) if workers > 1 else None
+
+    def submit(k):
+        return [pool.submit(replicate, k, r) for r in range(s.replicates)]
+
+    def reference_map(curve, populations, names):
+        return _reference_curves(pool, workers, pending, curve, populations, names)
+
+    try:
+        pending = submit(grid[0]) if pool else []
+        gap_rng = _stream(controls.seed, 1)
+        ranks = []
+        for k in grid:
+            if pool:
+                # Queue at most one rank ahead. Consume failures in rank and
+                # replicate order even when a later fit finishes first.
+                current, pending = pending, submit(k + 1) if k < grid[-1] else []
+                fits = [job.result() for job in current]
+                del current
+            else:
+                fits = [replicate(k, r) for r in range(s.replicates)]
+            ranks.append(_rank(x, k, fits, s, gap_rng, pass_name, len(grid) > 1,
+                               grid[-1], detail, supplied, reference_map if pool else map))
+            del fits
+        return ranks
+    finally:
+        if pool:
+            pool.shutdown(cancel_futures=True)
+
+
+def _rank(x, k, fits, s, gap_rng, pass_name, search, upper, detail, supplied, reference_map):
     refs = supplied.get("references", {}).get(k)
     try:
-        result = summarize_rank(x.values, k, fits, s, gap_rng, upper, search=search, references=refs)
+        result = summarize_rank(x.values, k, fits, s, gap_rng, upper, search=search, references=refs,
+                                reference_map=reference_map)
     except (ValueError, ArithmeticError, RuntimeError) as e:
         raise type(e)(f"{pass_name} rank {k}: {e}") from e
     retained = result["retained"]
@@ -189,11 +241,8 @@ def _pass(x, s, controls, pass_name, detail, supplied, history, *, screening=Fal
     grid = rank_grid(s, x.shape[1], x.shape[0])
     upper = grid[-1]
     declarations = _supplied(supplied, s, upper, pass_name)
-    gap_rng = _stream(controls.seed, 1)
-    with (threadpool_limits(limits=1, user_api="blas"),
-          ThreadPoolExecutor(max_workers=min(s.replicates, controls.workers)) as pool):
-        ranks = [_rank(x, k, s, controls, observed_burdens, trials, pool, gap_rng, pass_name, len(grid) > 1,
-                       upper, detail, supplied) for k in grid]
+    with threadpool_limits(limits=1, user_api="blas"):
+        ranks = _ranks(x, grid, s, controls, observed_burdens, trials, pass_name, detail, supplied)
     decision = select_rank(ranks, s, x.shape[1])
     k = decision["selected_rank"]
     chosen = ranks[k-s.min_rank]

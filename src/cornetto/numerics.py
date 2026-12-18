@@ -106,6 +106,83 @@ def _roundoff(M):
     return 16 * np.finfo(float).eps * max(M.shape)
 
 
+def _certified(M, X, H, Z):
+    """Sufficient KKT check shared by all targets with this basis.
+
+    Every active Gram is a principal submatrix of the full Gram, so its
+    smallest eigenvalue is at least the full matrix's smallest eigenvalue.
+    Reserve twice the scalar roundoff margin and test all excluded columns.
+    Leave tiny margins and ill-conditioned bases to the per-support check.
+    """
+    if M.shape[1] > M.shape[0]:  # The full Gram is singular.
+        return np.zeros(X.shape[1], dtype=bool)
+    gamma = _roundoff(M)
+    gram = M.T @ M
+    try:
+        lower = np.linalg.eigvalsh(gram)[0] - 2 * gamma * gram.trace()
+    except np.linalg.LinAlgError:
+        lower = 0.0
+    if not isfinite(lower) or lower <= 0:
+        return np.zeros(X.shape[1], dtype=bool)
+    active = H > 0
+    g = M.T @ (X - Z)
+    allowance = gamma * (M.T @ (X + Z))
+    # When active residuals are within half their allowances, e bounds
+    # the corrected gradient norm on any support, with room for rounding.
+    e = 2 * sqrt(len(H)) * allowance.max(axis=0)
+    valid = (e >= np.finfo(float).tiny) & np.isfinite(e)
+    # The active correction is bounded by e/lower. For excluded columns,
+    # bound the gradient change by ||column|| * e/sqrt(lower).
+    positive = (np.abs(g) <= 0.5 * allowance) & (H * lower > e)
+    inactive = -g - 2 * allowance > e * (M.sum(axis=0).max() / sqrt(lower))
+    return valid & np.where(active, positive, inactive).all(axis=0)
+
+
+def _coefficients(M, x):
+    try:
+        if M.shape[1] == 1:
+            c = M[:, 0]
+            return np.array([max(float(c @ x) / float(c @ c), 0.0)])
+        h, _ = _project(M, x)
+    except (RuntimeError, ValueError, np.linalg.LinAlgError, ZeroDivisionError) as exc:
+        raise ArithmeticError(f"NNLS failed: {exc}") from exc
+    if h.shape != (M.shape[1],):
+        raise ArithmeticError("invalid NNLS coefficients")
+    return h
+
+
+def project_many(M, X):
+    """Project ordinary-scale targets onto a common unit-mass profile basis."""
+    H = np.empty((M.shape[1], X.shape[1]))
+    warnings = []
+    try:
+        for n, x in enumerate(X.T):
+            H[:, n] = _coefficients(M, x)
+        invalid = ~np.isfinite(H) | (H < 0)
+        if invalid.any():
+            n = np.flatnonzero(invalid.any(axis=0))[0]
+            raise ArithmeticError("invalid NNLS coefficients")
+        Z = M @ H
+        invalid = ~np.isfinite(Z) | (Z < 0)
+        if invalid.any():
+            n = np.flatnonzero(invalid.any(axis=0))[0]
+            raise ArithmeticError("invalid NNLS reconstruction")
+        changed = False
+        for n in np.flatnonzero(~_certified(M, X, H, Z)):
+            # Use the same matrix-vector product as the scalar check here.
+            # A column of the batched reconstruction may round differently.
+            x, h = X[:, n], H[:, n]
+            if _uncertain(M, x, h, M @ h):
+                alternatives = []
+                H[:, n] = _refine(M, x, h, alternatives)
+                changed = True
+                if alternatives:
+                    warnings.append(f"sample {n} has alternative optimal supports {alternatives}")
+    except ArithmeticError as exc:
+        raise ArithmeticError(f"sample {n}, components 0..{len(H)-1}: {exc}") from exc
+    return H, M @ H if changed else Z, warnings
+
+
 def _uncertain(M, x, h, z):
     """Check whether the exact optimum on this support can cross a KKT bound.
 
@@ -173,15 +250,8 @@ def nnls(M, x, *, check_support=True, alternatives=None, target_mass=None):
     M, x = np.asarray(M, dtype=float), np.asarray(x, dtype=float)
     if M.ndim != 2 or not min(M.shape) or x.shape != (M.shape[0],):
         raise ValueError("invalid NNLS basis or target shape")
-    try:
-        if M.shape[1] == 1:
-            c = M[:, 0]
-            h = np.array([max(float(c @ x) / float(c @ c), 0.0)])
-        else:
-            h, _ = _project(M, x)
-    except (RuntimeError, ValueError, np.linalg.LinAlgError, ZeroDivisionError) as exc:
-        raise ArithmeticError(f"NNLS failed: {exc}") from exc
-    if h.shape != (M.shape[1],) or not np.isfinite(h).all() or (h < 0).any():
+    h = _coefficients(M, x)
+    if not np.isfinite(h).all() or (h < 0).any():
         raise ArithmeticError("invalid NNLS coefficients")
     z = M @ h
     if not np.isfinite(z).all() or (z < 0).any():

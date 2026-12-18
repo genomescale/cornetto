@@ -7,7 +7,7 @@ import numpy as np
 from numba import njit
 
 from .data import _has_mask, burdens, matrix
-from .numerics import nnls
+from .numerics import nnls, project_many
 from .settings import bootstrap_trials
 
 EPS = 2.0**-23
@@ -25,7 +25,24 @@ def _draw(draws, key, shape):
     return value
 
 
-def prepare(X, settings, rng, *, observed_burdens=None, trials=None, draws=None):
+def sampling_columns(X, masses):
+    """Share read-only sampling distributions across fits of one population."""
+    columns = []
+    for j, total in enumerate(masses):
+        idx = np.flatnonzero(X[:, j])
+        # Advanced indexing gives a private array. Move the first maximum
+        # last, where the multinomial sampler assigns residual probability.
+        probabilities = X[idx, j].astype(np.float64, copy=False)
+        largest = probabilities.argmax()
+        idx[largest], idx[-1] = idx[-1], idx[largest]
+        probabilities[largest], probabilities[-1] = probabilities[-1], probabilities[largest]
+        probabilities /= float(total)
+        idx.flags.writeable = probabilities.flags.writeable = False
+        columns.append((idx, probabilities))
+    return tuple(columns)
+
+
+def prepare(X, settings, rng, *, observed_burdens=None, trials=None, draws=None, columns=None):
     """Bootstrap at observed depth, then normalize and rescale, before flooring."""
     draws = {} if draws is None else draws
     if observed_burdens is None:
@@ -54,16 +71,15 @@ def prepare(X, settings, rng, *, observed_burdens=None, trials=None, draws=None)
             # A valid multinomial can itself produce a count that binary64
             # cannot encode. Keep whole draws integer until arithmetic starts.
             Y = np.zeros(X.shape, dtype=np.int64)
+            if columns is None:
+                columns = sampling_columns(X, masses)
             for j, n in enumerate(trials):
                 if not n:
                     continue
-                occupied = np.flatnonzero(X[:, j])
+                occupied, probabilities = columns[j]
                 if len(occupied) == 1:
                     Y[occupied[0], j] = n
                     continue
-                largest = np.argmax(X[occupied, j])
-                occupied[largest], occupied[-1] = occupied[-1], occupied[largest]
-                probabilities = X[occupied, j] / masses[j]
                 Y[occupied, j] = rng.multinomial(n, probabilities)
         masses = np.asarray(trials, dtype=np.float64)
         if settings["normalize"] or settings["burden_multiplier"] is not None:
@@ -175,13 +191,15 @@ def _maxabs(x):
     return peak
 
 
-@njit(cache=True)
+@njit(cache=True, inline="always")
 def _direction(B, g, tau, L, factor, p):
-    """Return the ascent slope or zero for an already converged row."""
+    """Return the ascent slope and step 1-norm, or zeros on convergence."""
     d = len(g)
-    max_grad = _maxabs(g)
-    if max_grad == 0:
-        return 0.0
+    grad_norm = _sumabs(g)
+    if not math.isfinite(grad_norm):
+        raise ArithmeticError("nonfinite embedding gradient")
+    if grad_norm == 0:
+        return 0.0, 0.0
     shift = 0.0
     for attempt in range(9):
         if attempt == 1:
@@ -189,41 +207,40 @@ def _direction(B, g, tau, L, factor, p):
         elif attempt > 1:
             shift *= 10
         valid = True
-        # Form the lower Cholesky factor from the unshifted B on every trial.
-        for j in range(d):
-            for k in range(j + 1):
-                entry = B[j, k] + (shift if j == k else 0.0)
-                for l in range(k):
-                    entry -= factor[j, l] * factor[k, l]
-                if j == k:
-                    if not math.isfinite(entry) or entry <= 1e-18:
-                        valid = False
-                        break
-                    factor[j, k] = math.sqrt(entry)
-                else:
-                    factor[j, k] = entry / factor[k, k]
-            if not valid:
-                break
-        if not valid:
-            continue
+        # Build each Cholesky row and solve its forward equation immediately.
         for j in range(d):
             value = g[j]
+            diagonal = B[j, j] + shift
             for k in range(j):
-                value -= factor[j, k] * p[k]
+                entry = B[j, k]
+                for l in range(k):
+                    entry -= factor[j, l] * factor[k, l]
+                element = entry / factor[k, k]
+                factor[j, k] = element
+                diagonal -= element * element
+                value -= element * p[k]
+            if not math.isfinite(diagonal) or diagonal <= 1e-18:
+                valid = False
+                break
+            factor[j, j] = math.sqrt(diagonal)
             p[j] = value / factor[j, j]
+        if not valid:
+            continue
         for j in range(d - 1, -1, -1):
             value = p[j]
             for k in range(j + 1, d):
                 value -= factor[k, j] * p[k]
             p[j] = value / factor[j, j]
-        norm = _sumabs(p)
-        slope = _dot(g, p)
+        norm = slope = 0.0
+        for j in range(d):
+            norm += abs(p[j])
+            slope += g[j] * p[j]
         if math.isfinite(norm) and math.isfinite(slope) and slope > 0:
-            return slope
+            return slope, norm
         if attempt == 0 and slope == 0 and norm <= ROW_TOLERANCE_FACTOR * d:
             if norm == 0:
-                return 0.0
-            scaled = _dot(g / max_grad, p / _maxabs(p))
+                return 0.0, 0.0
+            scaled = _dot(g / _maxabs(g), p / _maxabs(p))
             if scaled > 0:
                 quiet = True
                 for i in range(len(L)):
@@ -231,13 +248,14 @@ def _direction(B, g, tau, L, factor, p):
                         quiet = False
                         break
                 if quiet:
-                    return 0.0
+                    return 0.0, 0.0
+    max_grad = _maxabs(g)
     for j in range(d):
         p[j] = g[j] / max_grad
     slope = _dot(g, p)
     if slope <= 0 or not math.isfinite(slope):
         raise ArithmeticError("no usable embedding direction")
-    return slope
+    return slope, _sumabs(p)
 
 
 @njit(cache=True)
@@ -280,12 +298,16 @@ def _adjust(x, L, offset, offsets, q, tau, change):
 
 
 @njit(cache=True)
-def _rows(rows, L, offsets, opposite_offsets, terms, tau, limit, steps, converged):
-    """Fit each row with the opposite side fixed, reusing local work space."""
+def _row_work(m, d):
+    return (np.empty(m), np.empty(m), np.empty((d, d)), np.empty((d, d)),
+            np.empty(d), np.empty(d), np.empty(d))
+
+
+@njit(cache=True)
+def _rows(rows, L, offsets, opposite_offsets, terms, tau, limit, steps, converged, work):
+    """The two row passes share work arrays. Only the first m rates are live."""
     m, d = L.shape
-    h, rates, prediction = np.empty(m), np.empty(m), np.empty(m)
-    B, factor = np.empty((d, d)), np.empty((d, d))
-    g, p, candidate = np.empty(d), np.empty(d), np.empty(d)
+    h, rates, B, factor, g, p, candidate = work
     delta = ROW_TOLERANCE_FACTOR * d
     for r in range(len(rows)):
         x, q = rows[r], terms[r]
@@ -304,19 +326,26 @@ def _rows(rows, L, offsets, opposite_offsets, terms, tau, limit, steps, converge
                 if not math.isfinite(rho):
                     raise ArithmeticError("nonfinite embedding rate")
                 rates[i] = rho
+            # Apply two consecutive outer products per traversal of B. Keep
+            # each sum in observation order, including the odd trailing row.
+            for i in range(0, m - 1, 2):
                 for j in range(d):
-                    weighted = rho * L[i, j]
+                    w0 = rates[i] * L[i, j]
+                    w1 = rates[i + 1] * L[i + 1, j]
+                    g[j] = g[j] - w0 - w1
+                    for k in range(j + 1):
+                        B[j, k] = B[j, k] + w0 * L[i, k] + w1 * L[i + 1, k]
+            if m % 2:
+                i = m - 1
+                for j in range(d):
+                    weighted = rates[i] * L[i, j]
                     g[j] -= weighted
                     for k in range(j + 1):
                         B[j, k] += weighted * L[i, k]
-            if not math.isfinite(_sumabs(g)):
-                raise ArithmeticError("nonfinite embedding gradient")
-            slope = _direction(B, g, tau, L, factor, p)
+            slope, norm = _direction(B, g, tau, L, factor, p)
             if slope == 0:
                 converged[r] = True
                 break
-            for i in range(m):
-                prediction[i] = _dot(L[i], p)
             gamma = 1.0
             for _trial in range(80):
                 changed = False
@@ -330,19 +359,22 @@ def _rows(rows, L, offsets, opposite_offsets, terms, tau, limit, steps, converge
                     converged[r] = True
                     break
                 gain = gamma * slope - penalty / (2.0 * tau)
+                peak = 0.0
                 for i in range(m):
-                    u = gamma * prediction[i]
+                    # Backtracking is rare. Recompute on retries so ordinary
+                    # steps need just one traversal and no prediction buffer.
+                    change = _dot(L[i], p)
+                    peak = max(peak, abs(change))
+                    u = gamma * change
                     if h[i] + u > LOG_RATE_CAP:
                         gain = -math.inf
                         break
                     gain -= _loss(h[i], rates[i], u)
                 if math.isfinite(gain) and gain >= 1e-4 * gamma * slope:
-                    x[:] = candidate
+                    for j in range(d):
+                        x[j] = candidate[j]
                     steps[r] += 1
-                    converged[r] = (
-                        gamma * _sumabs(p) <= delta
-                        and gamma * _maxabs(prediction) <= delta
-                    )
+                    converged[r] = gamma * norm <= delta and gamma * peak <= delta
                     break
                 gamma *= 0.5
             else:
@@ -353,8 +385,16 @@ def _rows(rows, L, offsets, opposite_offsets, terms, tau, limit, steps, converge
 
 
 @njit(cache=True)
-def _objective(Z, P, A, U, V, tau, constant):
-    predicted = P @ A
+def _squares(values):
+    total = 0.
+    for value in values.flat:
+        total += value * value
+    return total
+
+
+@njit(cache=True)
+def _objective(Z, P, A, U, V, tau, constant, predicted):
+    np.dot(P, A, predicted)
     value = -constant
     for f in range(len(Z)):
         for n in range(Z.shape[1]):
@@ -363,30 +403,36 @@ def _objective(Z, P, A, U, V, tau, constant):
                 raise ArithmeticError("invalid objective prediction")
             value += Z[f, n] * math.log(mean) - mean
     value -= (U.size + V.size) / 2 * math.log(2 * math.pi * tau)
-    value -= (np.sum(U * U) + np.sum(V * V)) / (2 * tau)
+    value -= (_squares(U) + _squares(V)) / (2 * tau)
     if not math.isfinite(value):
         raise ArithmeticError("nonfinite objective")
     return value
 
 
-@njit(cache=True)
-def _allocate(Z, P, A):
-    ratios = P @ A
-    for i in range(len(Z)):
-        for n in range(Z.shape[1]):
-            mean = ratios[i, n]
-            if not math.isfinite(mean) or mean <= 0:
-                raise ArithmeticError("invalid allocation denominator")
-            ratios[i, n] = Z[i, n] / mean
-    C = A * (P.T @ ratios)
-    return ratios, C
+@njit(cache=True, error_model="numpy")
+def _allocate(Z, P, A, ratios, C):
+    np.dot(P, A, ratios)
+    # Validate the whole matrix before using any quotient. Independent
+    # divisions can then be vectorized without relaxing IEEE arithmetic.
+    valid = True
+    for i in range(Z.size):
+        mean = ratios.flat[i]
+        valid &= (mean > 0.) & (mean <= np.finfo(np.float64).max)
+        ratios.flat[i] = Z.flat[i] / mean
+    if not valid:
+        raise ArithmeticError("invalid allocation denominator")
+    np.dot(P.T, ratios, C)
+    C *= A
 
 
 @njit(cache=True)
-def _update_profiles(P, ratios, A, recoveries, first, iteration):
-    Q = P * (ratios @ A.T)
+def _update_profiles(P, ratios, A, recoveries, first, iteration, Q):
+    np.dot(ratios, A.T, Q)
     for k in range(Q.shape[1]):
-        total = Q[:, k].sum()
+        total = 0.0
+        for f in range(len(P)):
+            Q[f, k] *= P[f, k]
+            total += Q[f, k]
         if total <= 0 or not math.isfinite(total):
             if not recoveries[k]:
                 first[k] = iteration
@@ -402,11 +448,17 @@ def _optimize(Z, totals, P, U, V, cap, minimum, interval, tolerance):
     K, N = len(U), len(V)
     a, b = np.zeros(K), np.zeros(N)
     tau = 1.0
-    A = np.exp(U @ V.T)
+    G = U @ V.T
+    A = np.exp(G)
+    ratios, C = np.empty_like(Z), np.empty_like(A)
+    Q = np.empty(P.shape)
+    u_terms, v_terms = np.empty_like(U), np.empty_like(V)
+    work = _row_work(max(K, N), U.shape[1])
+    log_totals = np.log(totals)
     constant = 0.0
     for value in Z.flat:
         constant += math.lgamma(1.0 + value)
-    initial = _objective(Z, P, A, U, V, tau, constant)
+    initial = _objective(Z, P, A, U, V, tau, constant, ratios)
     checked = initial
     recoveries = np.zeros(K, dtype=np.int64)
     first = np.zeros(K, dtype=np.int64)
@@ -416,7 +468,8 @@ def _optimize(Z, totals, P, U, V, cap, minimum, interval, tolerance):
     iteration = 0
     while iteration < cap:
         iteration += 1
-        G = U @ V.T
+        if iteration > 1:
+            np.dot(U, V.T, G)
         for n in range(N):
             peak = -math.inf
             for k in range(K):
@@ -427,10 +480,10 @@ def _optimize(Z, totals, P, U, V, cap, minimum, interval, tolerance):
                 scale += A[k, n]
             if scale <= 0 or not math.isfinite(scale):
                 raise ArithmeticError("invalid sample offset normalization")
-            b[n] = math.log(totals[n]) - peak - math.log(scale)
+            b[n] = log_totals[n] - peak - math.log(scale)
             for k in range(K):
                 A[k, n] = totals[n] * A[k, n] / scale
-        ratios, C = _allocate(Z, P, A)
+        _allocate(Z, P, A, ratios, C)
         for k in range(K):
             peak = -math.inf
             for n in range(N):
@@ -442,16 +495,18 @@ def _optimize(Z, totals, P, U, V, cap, minimum, interval, tolerance):
             if scale <= 0 or not math.isfinite(scale) or total <= 0 or not math.isfinite(total):
                 raise ArithmeticError("invalid signature allocation or normalization")
             a[k] = math.log(total) - peak - math.log(scale)
-        _rows(U, V, a, b, C @ V, tau, 100, steps[:K], row_ok[:K])
-        _rows(V, U, b, a, C.T @ U, tau, 3, steps[K:], row_ok[K:])
-        tau = max((np.sum(U * U) + np.sum(V * V)) / (U.size + V.size), EPS)
+        np.dot(C, V, u_terms)
+        _rows(U, V, a, b, u_terms, tau, 100, steps[:K], row_ok[:K], work)
+        np.dot(C.T, U, v_terms)
+        _rows(V, U, b, a, v_terms, tau, 3, steps[K:], row_ok[K:], work)
+        tau = max((_squares(U) + _squares(V)) / (U.size + V.size), EPS)
         if not math.isfinite(tau):
             raise ArithmeticError("nonfinite embedding variance")
         # A and ratios belong to the incoming allocation, even after both passes.
-        _update_profiles(P, ratios, A, recoveries, first, iteration)
+        _update_profiles(P, ratios, A, recoveries, first, iteration, Q)
         if iteration % interval == 0:
             previous = checked
-            checked = _objective(Z, P, A, U, V, tau, constant)
+            checked = _objective(Z, P, A, U, V, tau, constant, ratios)
             change = abs(checked - previous) / max(abs(previous), EPS)
             if iteration >= minimum and change < tolerance and row_ok.all():
                 converged = True
@@ -495,6 +550,19 @@ def errors(observed, predicted):
 
 def project(X, W):
     """Refit on the original scale, preserving solver-specific support evidence."""
+    shifts = np.frexp(X.max(axis=0))[1]
+    shifts[np.abs(shifts) <= 256] = 0
+    if W.shape[1] > 1 and not shifts.any():
+        H, Z, warnings = project_many(np.asarray(W, dtype=float), np.asarray(X, dtype=float))
+    else:
+        H, warnings = _project_columns(X, W, shifts)
+        Z = W @ H
+    scores, total = errors(X, Z)
+    return dict(W=W, H=H, sample_errors=scores, total_error=total, warnings=warnings)
+
+
+def _project_columns(X, W, shifts):
+    """Handle one-component fits and targets that need power-of-two scaling."""
     H = np.empty((W.shape[1], X.shape[1]))
     warnings = []
     for n, x in enumerate(X.T):
@@ -502,8 +570,7 @@ def project(X, W):
         try:
             # An exact power-of-two normalization keeps the least-squares
             # products in range, including for the smallest subnormals.
-            exponent = math.frexp(float(x.max()))[1]
-            shift = exponent if abs(exponent) > 256 else 0
+            shift = shifts[n]
             target = x
             if shift:
                 with np.errstate(under="ignore"):
@@ -523,17 +590,18 @@ def project(X, W):
             raise ArithmeticError(f"sample {n}, components 0..{W.shape[1]-1}: {exc}") from exc
         if alternatives:
             warnings.append(f"sample {n} has alternative optimal supports {alternatives}")
-    scores, total = errors(X, W @ H)
-    return dict(W=W, H=H, sample_errors=scores, total_error=total, warnings=warnings)
+    return H, warnings
 
 
-def run_fit(X, rank, replicate, settings, rng, *, prepared=None, observed_burdens=None, trials=None, draws=None):
+def run_fit(X, rank, replicate, settings, rng, *, prepared=None, observed_burdens=None,
+            trials=None, draws=None, columns=None):
     """Return all numerical fields. The public wrapper attaches matrix identities."""
     draws = {} if draws is None else draws
     if set(draws) - {"bootstrap", "P", "U", "V"}:
         raise ValueError("unknown supplied fit draw")
     if prepared is None:
-        Y = prepare(X, settings, rng, observed_burdens=observed_burdens, trials=trials, draws=draws)
+        Y = prepare(X, settings, rng, observed_burdens=observed_burdens, trials=trials, draws=draws,
+                    columns=columns)
         Y = np.asarray(Y, dtype=np.float64)
     else:
         if "bootstrap" in draws:

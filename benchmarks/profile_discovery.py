@@ -2,6 +2,7 @@
 from collections import defaultdict
 from contextlib import ExitStack
 import json
+import math
 import statistics
 from time import perf_counter
 from unittest.mock import patch
@@ -36,10 +37,10 @@ def discovery_profile():
     durations = defaultdict(list)
     with ExitStack() as stack:
         for module, names in (
-                (discovery, ("_prepare", "burdens", "fingerprint")),
+                (discovery, ("_prepare", "burdens", "sampling_columns", "fingerprint")),
                 (optimizer, ("prepare", "_optimize", "project", "nnls")),
                 (selection, ("project",)),
-                (numerics, ("_project", "_uncertain", "_refine"))):
+                (numerics, ("_project", "_certified", "_uncertain", "_refine"))):
             for name in names:
                 stack.enter_context(patch.object(module, name, timed(name, getattr(module, name))))
         for _ in range(5):
@@ -47,22 +48,24 @@ def discovery_profile():
             start = perf_counter()
             result = run()
             calls["discover"].append(perf_counter() - start)
+            calls.setdefault("_uncertain", [])
             calls.setdefault("_refine", [])
             for key in ("W", "H", "sample_errors", "supports", "silhouettes"):
                 np.testing.assert_array_equal(baseline[key], result[key])
             assert baseline.retained == result.retained and baseline.groups == result.groups
             for name, samples in calls.items():
-                durations[name].append(sum(samples) * 1000)
-    return {name: dict(calls=len(calls[name]), ms=round(statistics.median(times), 4))
+                durations[name].append(math.fsum(samples) * 1000)
+    return {name: dict(calls=len(calls[name]), ms=statistics.median(times))
             for name, times in durations.items()}
 
 
 @njit
 def row_workspaces(rows, side1, side2, empty, steps, converged, sweeps):
     # Empty rows isolate the fixed setup of each _rows call from arithmetic.
+    work = optimizer._row_work(max(len(side1), len(side2)), rows.shape[1])
     for _ in range(sweeps):
-        optimizer._rows(rows, side1, empty, empty, rows, 1., 0, steps, converged)
-        optimizer._rows(rows, side2, empty, empty, rows, 1., 0, steps, converged)
+        optimizer._rows(rows, side1, empty, empty, rows, 1., 0, steps, converged, work)
+        optimizer._rows(rows, side2, empty, empty, rows, 1., 0, steps, converged, work)
 
 
 @njit
@@ -82,12 +85,12 @@ def kernel_profile(n, k):
     z = np.maximum(x.astype(np.float64), optimizer.EPS)
     init = (z, z.sum(axis=0), optimizer.initialize_profiles(z, k, "random", rng, {}),
             rng.standard_normal((k, k)), rng.standard_normal((n, k)))
-    # G, ratios, product and C, two row targets, two squares, profile product and Q.
+    # Reference allocation cost for the previous per-sweep matrix temporaries.
     shapes = ((k, n), (96, n), (k, n), (k, n), (k, k), (n, k),
               (k, k), (n, k), (96, k), (96, k))
     work = (np.empty((0, k)), init[3], init[4], np.empty(0),
             np.empty(0, dtype=np.int64), np.empty(0, dtype=np.bool_))
-    probes = {"optimize": (optimizer._optimize, init, (100, 100, 10, 0.), 1),
+    probes = {"optimize": (optimizer._optimize, init, (100, 100, 10, 1e-8), 1),
               "row_setup": (row_workspaces, work, (10000,), 100),
               "matrix_alloc": (matrix_workspaces, (), (shapes, 10000), 100)}
     results = {}
@@ -102,7 +105,7 @@ def kernel_profile(n, k):
             elapsed = perf_counter() - start
             if i:
                 times.append(elapsed * 1000 / factor)
-        results[name] = dict(ms=round(statistics.median(times), 5))
+        results[name] = dict(ms=statistics.median(times))
         if config.NRT_STATS:
             count = rtsys.get_allocation_stats().alloc - start_count
             results[name]["allocations"] = count / factor

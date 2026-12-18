@@ -4,8 +4,8 @@ import numpy as np
 import pytest
 
 from cornetto.optimizer import (
-    EPS, _adjust, _allocate, _direction, _loss, _update_profiles, errors,
-    initialize_profiles, prepare, project, run_fit,
+    EPS, _adjust, _allocate, _direction, _loss, _row_work, _rows, _update_profiles,
+    errors, initialize_profiles, prepare, project, run_fit, sampling_columns,
 )
 from cornetto.settings import defaults
 
@@ -24,6 +24,21 @@ def test_reference_bootstrap_order_and_rounding():
     X = np.array([[0, 4, 2, 4, 0, 1.5], [0, 0, 0, 2.5, 0, 0]]).T
     result = prepare(X, settings(burden_multiplier=None), Draws())
     np.testing.assert_array_equal(result.T, [[0, 4, 1, 5, 0, 2], [0, 0, 0, 2, 0, 0]])
+
+
+def test_reused_bootstrap_columns_preserve_draw_order_and_generator_state():
+    X = np.array([[3., 0, .25], [3, 4, 0], [0, 0, 0], [2.25, 0, 0]])
+    columns = sampling_columns(X, (8.25, 4, .25))
+    for indices, probabilities in columns:
+        assert not indices.flags.writeable and not probabilities.flags.writeable
+    rng, reference = np.random.default_rng(73), np.random.default_rng(73)
+    for _ in range(3):
+        actual = prepare(X, settings(burden_multiplier=None), rng, columns=columns)
+        expected = np.zeros_like(actual)
+        expected[[3, 1, 0], 0] = reference.multinomial(8, np.array([2.25, 3, 3]) / 8.25)
+        expected[1, 1] = 4
+        np.testing.assert_array_equal(actual, expected)
+    assert rng.bit_generator.state == reference.bit_generator.state
 
 
 def test_independent_multinomial_sampling_law():
@@ -123,7 +138,8 @@ def test_allocation_identities_and_profile_recovery():
     Z = np.array([[2.5, 4.5], [1.5, 2], [8, 1.5]])
     P = np.array([[2, 1], [1, 1], [1, 2]]) / 4
     A = np.array([[8., 4], [4., 4]])
-    J, C = _allocate(Z, P, A)
+    J, C = np.empty_like(Z), np.empty_like(A)
+    _allocate(Z, P, A, J, C)
     np.testing.assert_allclose(C, [[7, 4.5], [5, 3.5]])
     np.testing.assert_allclose(C.sum(axis=0), Z.sum(axis=0))
     Q = P * (J @ A.T)
@@ -131,16 +147,43 @@ def test_allocation_identities_and_profile_recovery():
     np.testing.assert_allclose(Q, [[5, 2], [2, 1.5], [4.5, 5]])
     count = np.zeros(2, dtype=int)
     first = np.zeros(2, dtype=int)
-    _update_profiles(P, J, A, count, first, 1)
+    _update_profiles(P, J, A, count, first, 1, Q)
     np.testing.assert_allclose(P, [[10/23, 4/17], [4/23, 3/17], [9/23, 10/17]])
     A[0, :] = 0
-    _update_profiles(P, J, A, count, first, 2)
-    _update_profiles(P, J, A, count, first, 3)
+    _update_profiles(P, J, A, count, first, 2, Q)
+    _update_profiles(P, J, A, count, first, 3, Q)
     np.testing.assert_allclose(P[:, 0], 1/3)
     np.testing.assert_array_equal(count, [2, 0])
     np.testing.assert_array_equal(first, [2, 0])
+
+
+@pytest.mark.parametrize("invalid", [0., -1., np.inf, -np.inf, np.nan])
+def test_invalid_denominator_rejected_before_using_ratios(invalid):
+    Z = np.ones((1, 17))
+    A = np.ones_like(Z)
+    A[0, -1] = invalid
+    C = np.full_like(A, -1.)
     with pytest.raises(ArithmeticError, match="denominator"):
-        _allocate(Z, P, np.zeros_like(A))
+        _allocate(Z, np.ones((1, 1)), A, np.empty_like(Z), C)
+    np.testing.assert_array_equal(C, -1.)
+
+
+def test_reused_row_work_includes_odd_tail_and_ignores_unused_entries():
+    # At zero, each rate and the prior precision equal one. The first
+    # Newton step therefore has a direct dense solution for any row count.
+    L = np.array([[1., 2.], [0., 1.], [2., -1.], [-1., 2.], [1., 1.]])
+    work = _row_work(len(L), 2)
+    for buffer in work:
+        buffer.fill(np.nan)
+    for m in (5, 2, 3, 1):
+        rows = np.zeros((1, 2))
+        terms = L[:m].sum(axis=0, keepdims=True) + [[0.01, -0.02]]
+        steps = np.empty(1, dtype=np.int64)
+        converged = np.empty(1, dtype=bool)
+        _rows(rows, L[:m], np.zeros(1), np.zeros(m), terms, 1., 1, steps, converged, work)
+        expected = np.linalg.solve(np.eye(2) + L[:m].T @ L[:m], [0.01, -0.02])
+        np.testing.assert_allclose(rows[0], expected, rtol=0., atol=4*np.finfo(float).eps)
+        assert steps[0] == 1 and not converged[0]
 
 
 def test_moving_embeddings_one_sweep():
@@ -169,9 +212,9 @@ def test_direction_damping_fallback_and_tiny_proposal():
     g = np.array([2.0])
     L, B = np.zeros((1, 1)), np.zeros((1, 1))
     p = np.empty(1)
-    assert _direction(B, g, 1.0, L, B.copy(), p) == 4.0  # First damped direction.
+    assert _direction(B, g, 1.0, L, B.copy(), p) == (4.0, 2.0)  # First damped direction.
     B[0, 0] = -1e20
-    assert _direction(B, g, 1.0, L, B.copy(), p) == 2.0  # Normalized gradient.
+    assert _direction(B, g, 1.0, L, B.copy(), p) == (2.0, 1.0)  # Normalized gradient.
     assert p[0] == 1.0
     assert _loss(-800., 0., 800.) == 1.0
     assert _loss(0., 1., 1e-10) == pytest.approx(5e-21, abs=1e-30)

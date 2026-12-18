@@ -83,4 +83,4 @@ Run `python benchmarks/benchmark.py`. The default case generates 128 specimens o
 
 The script starts with a private empty Numba cache, measures compilation using Numba events and times the complete first discovery after imports. Each warm measurement is the median of three discoveries. The script checks exact equality of profiles, exposures, errors, support, silhouettes, retained replicates and groups across worker counts. Peak RSS covers the whole process including imports and compilation.
 
-See the [discovery timings and memory measurements](performance.md#full-discovery). They depend on hardware, library builds, dimensions and concurrent load. The script reports its settings and environment in JSON so runs can be compared.
+See the [discovery timings and memory measurements](performance.md). They depend on hardware, library builds, dimensions and concurrent load. The script reports its settings and environment in JSON so runs can be compared.

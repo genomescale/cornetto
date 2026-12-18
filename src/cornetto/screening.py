@@ -1,5 +1,7 @@
 """Component-wise concentration screening on observed burdens."""
 import math
+
+import numpy as np
 from numpy.typing import ArrayLike
 
 from .data import Matrix, Record, burdens, fingerprint, matrix, provenance
@@ -17,12 +19,13 @@ def screen_parameters(n):
 
 
 def _gini(prefix):
-    # Binary64 reduction order matters at the two strict decision boundaries.
+    # Accumulate in ascending order. Pairwise sums can cross the strict gate
+    # or decrease threshold. Recompute the weights for each shorter prefix.
     n = len(prefix)
-    total = numerator = 0.
-    for i, (ratio, _) in enumerate(prefix, 1):
-        total += ratio
-        numerator += (2*i - n - 1) * ratio
+    weights = np.arange(1 - n, n, 2, dtype=np.float64)
+    with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+        total = float(prefix.cumsum()[-1])
+        numerator = float((weights * prefix).cumsum()[-1])
     denom = n * total
     if not math.isfinite(denom) or not math.isfinite(numerator):
         raise ArithmeticError("nonfinite Gini reduction")
@@ -58,16 +61,17 @@ def _trace(component, initial, candidates, limit):
 
 
 def _component(exposures, totals, positions, limit, component):
-    ordered = [(float(x) / t, p) for x, t, p in zip(exposures, totals, positions, strict=True)]
-    if not all(math.isfinite(r) for r, _ in ordered):
+    with np.errstate(over="ignore", under="ignore"):
+        ratios = exposures / np.asarray(totals, dtype=np.float64)
+    if not np.isfinite(ratios).all():
         raise ArithmeticError(f"nonfinite exposure ratio for component {component!r}")
-    # The sort is stable. Among equal ratios the last original specimen is tested first.
-    ordered.sort(key=lambda pair: pair[0])
+    # Among equal ratios the last original specimen is tested first.
+    order = np.argsort(ratios, kind="stable")
+    ordered = ratios[order]
 
     def candidates():
-        while ordered:
-            _, position = ordered.pop()
-            yield position, _gini(ordered)
+        for i in range(len(order) - 1, 0, -1):
+            yield positions[order[i]], _gini(ordered[:i])
 
     return _trace(component, _gini(ordered), candidates(), limit)
 
@@ -99,6 +103,7 @@ def _screen(H, components, totals, specimens, positions, X_id, H_id, producer):
     if min(totals) <= 0:
         raise ValueError("screen requires positive observed burdens")
     params = screen_parameters(len(totals))
+    totals = np.asarray(totals, dtype=np.float64)
     evidence = [_component(row, totals, positions, params["limit"], c)
                 for c, row in zip(components, H, strict=True)]
     proposed = _proposals(evidence, positions, specimens)

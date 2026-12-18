@@ -114,6 +114,31 @@ def test_exact_assignment_and_nontrivial_mst_path():
     assert group_profiles(W, 2, "mst")[0] == [[0, 3, 4], [1, 2, 5]]
 
 
+def test_assignment_first_minima_and_conflicts():
+    # Tied rows can still choose their first minima if the columns differ.
+    assert assignment([[1., 0., 0.], [0., 0., 1.]]).tolist() == [1, 0]
+    # Conflicting minima need a global solution, including rectangular costs.
+    assert assignment([[1., 2., 3.], [0., 5., 7.]]).tolist() == [1, 0]
+    profiles = np.eye(3)
+    pooled = np.column_stack([profiles, profiles[:, [2, 0, 1]], profiles[:, [1, 2, 0]]])
+    for method in ("first", "mst"):
+        groups, scores = group_profiles(pooled, 3, method)
+        assert groups == [[0, 4, 8], [1, 5, 6], [2, 3, 7]]
+        np.testing.assert_array_equal(scores, np.ones(3))
+
+
+def test_gap_keeps_small_pools_custom_metrics_and_supplied_draws_serial():
+    def reject(*args):
+        pytest.fail("unexpected parallel reference dispatch")
+
+    rng = np.random.default_rng(122)
+    profiles = rng.random((5, 120))
+    consistency(profiles[:, :20], "cosine", 5, rng, reference_map=reject)
+    consistency(profiles, lambda p: distances(p), 5, rng, reference_map=reject)
+    references = (rng.random(profiles.shape) for _ in range(50))
+    consistency(profiles, "euclidean", 5, None, references, reference_map=reject)
+
+
 def test_silhouette_exceptions():
     pooled = np.full((2, 4), 0.5)
     for rank in (1, 4):

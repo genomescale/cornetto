@@ -58,6 +58,16 @@ estimated group count is 3 and discovery selects rank 1. The previous
 rounded recurrence selected rank 2. This demonstrates a possible decision
 change on controlled inputs. Its frequency in actual cohorts is unknown.
 
+## Optional alignment
+
+For `first` and `mst` consensus, each row initially chooses its first
+minimum-cost column. If these columns are distinct, the assignment
+attains the sum of the row minima. Every optimum must attain every row
+minimum, so this choice is also lexicographically first. A column
+collision invokes the exact assignment solver. The `first` method applies
+each assignment directly to the first fit. The `mst` method retains
+exact edge weights and stops adding edges once the tree is connected.
+
 ## Warm measurements
 
 On macOS 26.7.3 arm64, Python 3.12.2, NumPy 2.5.5 and Numba 0.68.1, the

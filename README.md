@@ -1,12 +1,37 @@
 # Cornetto
 
-Cornetto discovers recurring mutational signatures from a channel-by-specimen
-matrix. It fits replicate models with correlated log exposures, builds one
-consensus per candidate rank and reports the evidence for selecting a rank.
-Optional screening can remove concentrated outliers and repeat discovery once.
+**Cornetto is an independent, from-scratch implementation** of the Cornet
+model for discovering co-occurring mutational signatures and MuSiCal's
+methods for consensus building, rank selection and outlier screening.
 
-This is an independent implementation of the
-[clean-room specification](cornetto-clean-room-specification.md).
+## Original methods and software
+
+Please credit the original authors when using these methods. The first two
+authors of each paper contributed equally.
+
+- **MuSiCal** — Hu Jin, Doga C. Gulhan, Benedikt Geiger, Daniel Ben-Isvy,
+  David Geng, Viktor Ljungström, and Peter J. Park.
+  [Accurate and sensitive mutational signature analysis with MuSiCal](https://doi.org/10.1038/s41588-024-01659-0).
+  *Nature Genetics* **56**, 541–552 (2024).
+- **Cornet** — Hu Jin, Benedikt Geiger, Dominik Glodzik, Doga C. Gulhan,
+  and Peter J. Park.
+  [Correlation-aware discovery of co-occurring mutational signatures in cancer](https://doi.org/10.64898/2026.09.14.751548).
+  *bioRxiv* preprint (2026).
+- **Original software** — Hu Jin and Doga C. Gulhan developed
+  [MuSiCal](https://github.com/parklab/MuSiCal).
+  [Benedikt Geiger](https://pypi.org/project/sonata-tools/) implemented
+  Cornet in [Sonata](https://github.com/parklab/Sonata), and Hu Jin
+  integrated Cornet into MuSiCal.
+
+## What Cornetto does
+
+Given a channel-by-specimen matrix, Cornetto fits replicate models with
+correlated log exposures, builds one consensus per candidate rank and
+reports the evidence for selecting a rank. Optional screening can remove
+concentrated outliers and repeat discovery once.
+
+The [clean-room specification](cornetto-clean-room-specification.md)
+defines Cornetto's algorithms and numerical conventions.
 [Conformance tests and benchmark results](docs/numerics.md) cover the numerical core.
 [Discovery performance](docs/performance.md) describes workspace reuse,
 worker scheduling, compilation and the profiling commands.

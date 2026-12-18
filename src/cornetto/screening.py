@@ -4,7 +4,9 @@ import math
 import numpy as np
 from numpy.typing import ArrayLike
 
-from .data import Matrix, Record, burdens, fingerprint, matrix, provenance
+from intermezzo.data import Matrix, Record, burdens, fingerprint, matrix
+
+from . import provenance
 
 
 GATE = .65

@@ -4,8 +4,9 @@ import csv
 import json
 import sys
 
+from intermezzo.storage import check_destination, read_json
+
 from . import defaults, discover, discover_cohort, fit, read_matrix, save, screen
-from .storage import _check_destination, read_json
 
 
 def parser():
@@ -56,7 +57,7 @@ def main(argv=None):
         return
     out = args.pop("out")
     try:
-        _check_destination(out)
+        check_destination(out)
         config = read_json(args.pop("settings")) if "settings" in args else {}
         if not isinstance(config, dict):
             raise ValueError("settings must be a JSON object")

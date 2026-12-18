@@ -3,7 +3,7 @@ import numpy as np
 import pytest
 
 import cornetto as co
-from cornetto.data import burdens
+from intermezzo.data import burdens
 from cornetto.discovery import _prepare
 
 X = np.array([[3, 1, 3, 3], [1, 3, 1, 1]])
@@ -225,7 +225,7 @@ def test_failed_cleaned_pass_not_replaced(monkeypatch):
 
 
 def test_publication_error_and_retry(tmp_path, monkeypatch):
-    import cornetto.storage as storage
+    from intermezzo import storage
     r = co.discover(X, seed=1, **FAST)
     path = tmp_path / "output"
     def interrupt(*args):

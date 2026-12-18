@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Correlation-aware de novo mutational signature discovery"
 requires-python = ">=3.11"
 readme = "README.md"
-dependencies = ["numpy>=1.26", "scipy>=1.13", "numba>=0.60", "threadpoolctl>=3"]
+dependencies = ["intermezzo>=0.1,<0.2", "numpy>=1.26", "scipy>=1.13", "numba>=0.60", "threadpoolctl>=3"]
 
 [project.optional-dependencies]
 test = ["pytest>=8"]

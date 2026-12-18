@@ -1,5 +1,5 @@
 """Human-readable tables with axis metadata for subsequent analyses."""
-from .storage import _dump, _encode, write_table
+from intermezzo.storage import encode, write_json, write_table
 
 
 def _pass_tables(r, path, prefix):
@@ -18,6 +18,6 @@ def summaries(result, path):
     elif result.operation in ("discover", "fit"):
         _pass_tables(result, path, "")
     elif result.operation == "screen":
-        _dump(path / "proposals.json", _encode(result.proposed))
+        write_json(path / "proposals.json", encode(result.proposed))
     else:
         raise ValueError("unknown analysis operation")

@@ -7,7 +7,8 @@ import numpy as np
 from numba import njit
 from scipy.stats import mannwhitneyu
 
-from .data import _has_mask, _numeric
+from intermezzo.data import has_mask, numeric_array
+
 from .optimizer import project
 
 REFERENCE_COUNT = 50
@@ -22,7 +23,7 @@ def assignment(cost):
     encoding of the assignment as low-order integer digits. A one-unit
     difference in the exact cost then always dominates the tie breaker.
     """
-    cost = _numeric(cost, False, signed=True)
+    cost = numeric_array(cost, signed=True)
     n, m = cost.shape
     if n > m:
         raise ValueError("assignment requires finite costs and at least as many columns as rows")
@@ -150,7 +151,7 @@ def distances(population, metric="cosine"):
     size = population.shape[1]
     if callable(metric):
         raw = metric(population.copy())
-        if _has_mask(raw) or np.asarray(raw).dtype.kind not in "fiu":
+        if has_mask(raw) or np.asarray(raw).dtype.kind not in "fiu":
             raise ValueError("dissimilarities must be real numeric values")
         dist = np.asarray(raw)
     elif metric == "euclidean":
@@ -426,7 +427,7 @@ def consistency(pooled, metric, kmax, rng, references=None, *, reference_map=map
         if supplied is None:
             return lower + span * rng.random(pooled.shape)
         raw = next(supplied, None)
-        if _has_mask(raw) or np.asarray(raw).dtype.kind not in "fiu":
+        if has_mask(raw) or np.asarray(raw).dtype.kind not in "fiu":
             raise ValueError(f"missing or invalid reference {i} draws")
         draws = np.asarray(raw, dtype=np.float64)
         if (draws.shape != pooled.shape or not np.isfinite(draws).all()

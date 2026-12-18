@@ -2,8 +2,9 @@
 
 Some operations use the signs of individual NNLS coefficients. For example,
 counting an exact zero as a positive exposure can change a Gini screen or a
-bootstrap assignment frequency. Both packages use the same scalar support check in
-[`numerics.py`](../src/cornetto/numerics.py). It never thresholds an exposure.
+bootstrap assignment frequency. Both packages use
+[Intermezzo's scalar support check](https://github.com/genomescale/intermezzo/blob/main/src/intermezzo/numerics.py#L219-L272).
+It never thresholds an exposure.
 Score-only trial projections in Libretto can skip this check.
 
 ## When the ordinary solution is sufficient
@@ -132,5 +133,6 @@ The second signature was positive in **30 of 100** draws, down from 77.
 For the unpadded (1, 1) target at each of `d = 2⁻¹⁵, 2⁻²⁹, 2⁻⁴⁰`, all
 100 repeated projections refined, compared with zero originally. The same
 held for the three-channel nonzero-residual test in
-[`test_exposure_signs.py`](../tests/test_exposure_signs.py). Each batch of
-100 small solves took about 5.3–5.6 ms after the change and 1 ms before.
+[Intermezzo's numerical suite](https://github.com/genomescale/intermezzo/blob/main/tests/test_numerics.py).
+Each batch of 100 small solves took about 5.3–5.6 ms after the change
+and 1 ms before.

@@ -9,7 +9,7 @@ from numbers import Integral, Real
 
 import numpy as np
 
-from .data import Record, _has_mask
+from intermezzo.data import Record, has_mask
 
 
 CONVENTIONS = Record(
@@ -58,7 +58,7 @@ def _owned(value):
 def _parameter(value, path):
     """Keep the callback's objects separate from comparable historical evidence."""
     if isinstance(value, np.ndarray):
-        if (value.dtype.kind not in "biuf" or value.itemsize > 8 or _has_mask(value)
+        if (value.dtype.kind not in "biuf" or value.itemsize > 8 or has_mask(value)
                 or not np.isfinite(value).all()):
             raise ValueError(f"{path}: expected a finite real numeric array")
         return ("array", value.dtype.str, value.shape, tuple(np.asarray(value).ravel().tolist()))

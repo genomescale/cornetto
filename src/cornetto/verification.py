@@ -8,8 +8,10 @@ import math
 import numpy as np
 from numpy.typing import ArrayLike
 
-from .data import Matrix, Record, _has_mask, burdens, fingerprint, labels, matrix, provenance, validate_seed
-from .numerics import SOLVER
+from intermezzo.data import Matrix, Record, burdens, fingerprint, has_mask, labels, matrix, validate_seed
+from intermezzo.numerics import SOLVER
+
+from . import provenance
 from .screening import (_component, _proposals, _removals, _trace, screen_parameters,
                         survivor_offsets)
 from .selection import gap_choice, gap_size, retain, select_rank, stability
@@ -41,7 +43,7 @@ def _check_components(components, rank):
 
 
 def _vector(values, n, name, low=0., high=math.inf):
-    _require(not _has_mask(values), f"masked {name}")
+    _require(not has_mask(values), f"masked {name}")
     v = np.asarray(values)
     _require(v.shape == (n,) and v.dtype.kind in "iuf" and np.isfinite(v).all()
              and (v >= low).all() and (v <= high).all(), f"invalid {name}")
@@ -163,7 +165,7 @@ def _check_rank(row, settings, n, tested):
 
     count = row.rank * len(retained)
     supports = np.asarray(row.supports)
-    _require(not _has_mask(row.supports) and supports.shape == (row.rank,) and supports.dtype.kind in "iu"
+    _require(not has_mask(row.supports) and supports.shape == (row.rank,) and supports.dtype.kind in "iu"
              and (supports > 0).all() and sum(map(int, supports)) == count, "consensus support")
     if settings.consensus != "hierarchical":
         _require((supports == len(retained)).all(), "aligned support")

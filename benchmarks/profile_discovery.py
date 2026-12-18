@@ -13,7 +13,8 @@ from numba.core.runtime import rtsys
 from threadpoolctl import threadpool_limits
 
 from benchmark import problem
-from cornetto import discovery, numerics, optimizer, selection
+from cornetto import discovery, optimizer, selection
+from intermezzo import numerics
 
 
 def discovery_profile():

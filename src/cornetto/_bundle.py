@@ -4,8 +4,9 @@ import math
 
 import numpy as np
 
-from .data import Record, _has_mask, labels
-from .storage import _check_array
+from intermezzo.data import Record, has_mask, labels
+from intermezzo.storage import check_array
+
 from .verification import (_at, _check_components, _check_controls, _check_errors,
                            _check_fit_errors, _check_screen, _complete, _passes, _require)
 
@@ -73,8 +74,8 @@ def read_evidence(d):
 def _array(row, name, shape, dtype=np.float64, *, nonnegative=False):
     a = row[name]
     with _at(name):
-        _check_array(a, shape, dtype)
-        if _has_mask(a) or not np.isfinite(a).all() or (nonnegative and (a < 0).any()):
+        check_array(a, shape, dtype)
+        if has_mask(a) or not np.isfinite(a).all() or (nonnegative and (a < 0).any()):
             raise ValueError("invalid numerical values")
     return a
 
@@ -131,7 +132,7 @@ def _same(record, evidence, fields):
         if a is b:
             continue
         if isinstance(b, np.ndarray):
-            equal = (isinstance(a, np.ndarray) and a.dtype == b.dtype and not _has_mask(a)
+            equal = (isinstance(a, np.ndarray) and a.dtype == b.dtype and not has_mask(a)
                      and np.array_equal(a, b))
         else:
             equal = type(a) is type(b) and a == b

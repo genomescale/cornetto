@@ -6,8 +6,9 @@ from numbers import Integral
 import numpy as np
 from numba import njit
 
-from .data import _has_mask, burdens, matrix
-from .numerics import nnls, project_many
+from intermezzo.data import burdens, has_mask, matrix
+from intermezzo.numerics import nnls, project_many
+
 from .settings import bootstrap_trials
 
 EPS = 2.0**-23
@@ -17,7 +18,7 @@ LOG_RATE_CAP = 700
 
 def _draw(draws, key, shape):
     raw = draws[key]
-    if _has_mask(raw) or np.asarray(raw).dtype.kind not in "iuf":
+    if has_mask(raw) or np.asarray(raw).dtype.kind not in "iuf":
         raise ValueError(f"invalid supplied {key} draw")
     value = np.array(raw, dtype=np.float64, order="C", copy=True)
     if value.shape != shape or not np.isfinite(value).all():
@@ -578,7 +579,7 @@ def _project_columns(X, W, shifts):
                 lost = np.flatnonzero((x > 0) & (target == 0))
                 if len(lost):
                     raise ArithmeticError(f"rescaling erased positive channel {lost[0]}")
-            h = nnls(W, target, alternatives=alternatives)
+            h, _ = nnls(W, target, alternatives=alternatives)
             if shift:
                 with np.errstate(over="ignore", under="ignore"):
                     scaled = np.ldexp(h, shift)

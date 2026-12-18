@@ -11,8 +11,10 @@ import numpy as np
 from numpy.typing import ArrayLike
 from threadpoolctl import threadpool_limits
 
-from .data import Matrix, Record, burdens, fingerprint, matrix, provenance, validate_seed
-from .numerics import SOLVER
+from intermezzo.data import Matrix, Record, burdens, fingerprint, matrix, validate_seed
+from intermezzo.numerics import SOLVER
+
+from . import provenance
 from .optimizer import run_fit, sampling_columns
 from .screening import _removals, _screen, survivor_offsets
 from .selection import select_rank, summarize_rank

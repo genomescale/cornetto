@@ -6,8 +6,8 @@ from itertools import combinations
 import numpy as np
 import pytest
 
-from cornetto import numerics
 from cornetto.optimizer import errors, project
+from intermezzo import numerics
 
 
 def _exact_supports(W, x):
@@ -50,7 +50,7 @@ def _compare(monkeypatch, W, X, fallback):
     warnings = []
     for n, x in enumerate(X.T):
         alternatives = []
-        H[:, n] = numerics.nnls(W, x, alternatives=alternatives)
+        H[:, n], _ = numerics.nnls(W, x, alternatives=alternatives)
         support = tuple(np.flatnonzero(H[:, n]).tolist())
         assert {support, *alternatives} == _exact_supports(W, x)
         if alternatives:

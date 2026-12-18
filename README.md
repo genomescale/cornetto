@@ -47,11 +47,15 @@ worker scheduling, compilation and the profiling commands.
 
 ## Quick start
 
-Run these commands from this checkout in an activated Python environment.
-Python 3.12 is the tested interpreter. The first fit includes Numba compilation.
+Check out [Intermezzo](https://github.com/genomescale/intermezzo) alongside
+Cornetto as `../intermezzo`. It provides the matrix and record types, file
+handling and nonnegative least squares solver shared with Libretto.
+Run these commands from the Cornetto checkout in an activated Python
+environment. Python 3.12 is the tested interpreter. The first fit includes
+Numba compilation.
 
 ```sh
-python -m pip install -e '.[test]'
+python -m pip install -e ../intermezzo -e '.[test]'
 cornetto defaults
 cornetto cohort --counts examples/counts.tsv --settings examples/short.json \
     --seed 17 --workers 2 --out discovery
@@ -201,6 +205,7 @@ scientific inputs and seeds.
 
 ```sh
 python -m pytest -q
+python -m pytest -q ../intermezzo/tests
 python benchmarks/benchmark.py
 ```
 

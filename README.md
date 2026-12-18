@@ -23,6 +23,15 @@ authors of each paper contributed equally.
   Cornet in [Sonata](https://github.com/parklab/Sonata), and Hu Jin
   integrated Cornet into MuSiCal.
 
+## Method guides
+
+- [How Cornetto works](how-cornetto-works.md) follows a tumor count matrix
+  through model fitting, consensus, rank selection and exposure estimation.
+  It includes a worked iteration and a way to compare two discoveries.
+- [How Cornet and Cornetto differ](cornetto-method-comparison.md) compares
+  the published algorithm and the Sonata and MuSiCal implementations with
+  Cornetto, including numerical decisions and evidence from cohort analyses.
+
 ## What Cornetto does
 
 Given a channel-by-specimen matrix, Cornetto fits replicate models with
